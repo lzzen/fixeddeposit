@@ -138,6 +138,9 @@ function render($data)
     return $html;
 }
 
+require_once __DIR__ . '/includes/bank_common.php';
+$bank_page_id = 'bankv3';
+
 ?>
 <html>
 
@@ -147,6 +150,7 @@ function render($data)
 </head>
 
 <body>
+<?php bank_render_nav(); ?>
     <h1>私人银行v1.3.0</h1>
 	<div>
 	    <textarea><?=$resp?></textarea>
@@ -157,7 +161,7 @@ function render($data)
 	
 
 
-    <div style="position:fixed;top:5px;right:10px;text-align:right;">
+    <div class="bank-wallet-panel" style="position:fixed;top:5px;right:10px;text-align:right;">
         <div style="margin:5px 0 5px 0;">Account : <span id="wallet_address" style="cursor:pointer;">点击连接</span></div>
         <div>
             Network: <span id="network_name">未连接</span>

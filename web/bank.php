@@ -132,6 +132,9 @@ function render($tokens)
     return $html;
 }
 
+require_once __DIR__ . '/includes/bank_common.php';
+$bank_page_id = 'bank';
+
 ?>
 <html>
 
@@ -141,6 +144,7 @@ function render($tokens)
 </head>
 
 <body>
+<?php bank_render_nav(); ?>
     <h1>私人银行v1.1.0</h1>
 	<div>
 	    <textarea><?=$resp?></textarea>
@@ -151,7 +155,7 @@ function render($tokens)
 	
 
 
-    <div style="position:fixed;top:5px;right:10px;">Address : <span id="wallet_address">点击连接</span></div>
+    <div class="bank-wallet-panel" style="position:fixed;top:5px;right:10px;">Address : <span id="wallet_address">点击连接</span></div>
 
 
 
