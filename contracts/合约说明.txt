@@ -1,0 +1,182 @@
+contracts/ 合约说明
+生成依据：源码阅读 + git 提交记录（作者 pozenqi）
+说明日期：2026-12-03
+
+一、结论（先看这个）
+
+1. 目录里有三条互不继承的产品线，不是“一个合约不断升级”：
+   - 每周提取十分之一：BTCBankTenWeek  ->  BTCBankTenWeekV2（逻辑上的后继，不是 Solidity 继承）
+   - 三日定存金库：FixedDepositVault
+   - ERC20 代币：WWfToken
+
+2. 按 git 最后一次改动时间，最新的源文件是：
+   contracts/WWfToken.sol
+   提交 fc0047d，2026-03-26，「部署到Arbitrum链」
+   改动：代币名称/符号从「参角吐纳」改为「永不梭哈」/「Never All-in」
+
+3. 若问的是「每周提取」这条线的最新版：
+   contracts/BTCBankTenWeekV2.sol
+   提交 c80f8a2，2026-03-19，「支持原生币转账。」
+   它是在 V1 上复制后新增 withdrawETH()，合约之间没有 is 关系。
+
+4. 带 _flattened 后缀的两个文件是把 OpenZeppelin 依赖拍平后的部署副本，
+   不是更新的业务版本。其中 WWfToken_flattened.sol 仍停在旧名称「参角吐纳」，
+   落后于当前的 WWfToken.sol，不要拿它当最新源码。
+
+
+二、文件清单与时间
+
+时间来自 git，不是磁盘修改时间（六个文件的磁盘时间都是检出时的同一时刻）。
+
+文件                              编译器        首次/末次相关提交              角色
+------------------------------   ----------   ---------------------------   --------------------------
+FixedDepositVault.sol            ^0.8.20      5b5c60c  2026-03-17 11:42     定存金库源码（最早写的）
+BTCBankTenWeek.sol               ^0.8.17      039c1af  2026-03-17 21:53     每周提取 V1，仅 ERC20
+FixedDepositVault_flattened.sol  ^0.8.20      039c1af  2026-03-17 21:53     金库的拍平副本
+WWfToken_flattened.sol           ^0.8.20      039c1af  2026-03-17 21:53     代币的拍平副本（名称已过时）
+WWfToken.sol                     ^0.8.20      039c1af 后于 fc0047d 2026-03-26  代币源码（目录内最近改动）
+BTCBankTenWeekV2.sol             ^0.8.17      c80f8a2  2026-03-19 00:13     每周提取 V2，ERC20 + 原生币
+
+提交顺序：
+  2026-03-17 11:42  5b5c60c  加入 FixedDepositVault.sol
+  2026-03-17 21:53  039c1af  加入 V1、WWfToken、两份 flattened
+  2026-03-19 00:13  c80f8a2  新增 BTCBankTenWeekV2.sol
+  2026-03-26 12:03  fc0047d  只改 WWfToken.sol 的名称和符号
+
+
+三、业务合约之间的关系
+
+没有 Solidity 继承。三条线各自独立，可以分开部署。
+
+                    （无继承，仅功能演进）
+    BTCBankTenWeek.sol  ----------------->  BTCBankTenWeekV2.sol
+         ERC20 每周提取 1/10                  同样规则 + withdrawETH()
+                                              用 address(0) 记原生币账本
+
+    FixedDepositVault.sol
+         原生币 / ERC20 定存，锁 3 天，仅 owner 可取
+         每次存入把该资产解锁时间重置为 now + 3 days
+
+    WWfToken.sol
+         固定总量 ERC20，部署时一次性铸给部署者
+         名称「永不梭哈」，符号「Never All-in」，总量 21_000_000 * 10^decimals
+
+V1 与 V2 的差异（V2 相对 V1 新增的部分）：
+  - receive() external payable，合约可以接收原生币
+  - withdrawETH()：对 address(this).balance 套用同一套「每周约十分之一」算法
+  - 原生币账本存在 tokenCubes[IERC20(address(0))]
+  - 转原生币使用 owner.call{value: ...}("")，失败则 revert
+  - ERC20 的 withdraw() 算法与 V1 相同，仍是 token.transfer，没有 SafeERC20
+
+定存金库和每周提取不是同一套规则：
+  - 金库：任何人可存，只有 owner 可取，锁定期 3 天，可指定收款地址和金额
+  - 每周提取：只有 owner 可调用，每 7 天才能取一次，金额由余额和历史记录算出，收款人固定为 owner
+
+
+四、Solidity 继承关系
+
+下面只列出本目录合约声明的父合约，以及拍平文件里能看到的 OpenZeppelin 父类。
+本目录的四个业务合约互不继承。
+
+1) BTCBankTenWeek / BTCBankTenWeekV2
+
+    （无父合约）
+    contract BTCBankTenWeek
+    contract BTCBankTenWeekV2
+
+    各自在文件内声明了一份精简 interface IERC20，没有 import。
+    V2 不是 V1 的子合约，存储布局虽相似，但是两份独立字节码。
+
+2) FixedDepositVault
+
+    Context
+      └── Ownable
+            └── FixedDepositVault
+    ReentrancyGuard
+      └── FixedDepositVault
+
+    contract FixedDepositVault is Ownable, ReentrancyGuard
+
+    源码 import：
+      @openzeppelin/contracts/access/Ownable.sol
+      @openzeppelin/contracts/utils/ReentrancyGuard.sol
+      @openzeppelin/contracts/token/ERC20/IERC20.sol
+      @openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol
+
+    构造函数：constructor(address initialOwner) Ownable(initialOwner)
+    权限：onlyOwner 用于 withdrawNative / withdrawERC20
+    重入保护：nonReentrant 用于 depositERC20、withdrawNative、withdrawERC20
+    库用法：using SafeERC20 for IERC20（safeTransferFrom / safeTransfer）
+
+    FixedDepositVault_flattened.sol 把上述依赖内联进同一文件，
+    末尾的业务合约与 FixedDepositVault.sol 一致，继承关系不变：
+      contract FixedDepositVault is Ownable, ReentrancyGuard
+    拍平文件里还能看到、但业务合约不直接继承的类型：
+      IERC20、IERC165、IERC1363、library SafeERC20、library StorageSlot
+
+3) WWfToken
+
+    Context
+      └── ERC20          同时实现 IERC20, IERC20Metadata, IERC20Errors
+            └── ERC20Permit    同时实现 IERC20Permit，并继承 EIP712, Nonces
+                  └── WWfToken
+
+    EIP712 is IERC5267
+    Nonces 无父合约，供 permit 的 nonce 使用
+
+    contract WWfToken is ERC20, ERC20Permit
+
+    源码 import：
+      @openzeppelin/contracts/token/ERC20/ERC20.sol
+      @openzeppelin/contracts/token/ERC20/extensions/ERC20Permit.sol
+
+    构造：
+      ERC20("永不梭哈", "Never All-in")
+      ERC20Permit("永不梭哈")
+      _mint(msg.sender, 21000000 * 10**decimals())
+
+    WWfToken_flattened.sol 内联了整份 OpenZeppelin ERC20 栈。
+    拍平文件末尾仍是 contract WWfToken is ERC20, ERC20Permit，
+    但构造参数还是旧的 ERC20("参角吐纳", "参角吐纳")。
+    继承关系与当前源码相同，代币名称以 WWfToken.sol 为准。
+
+    拍平文件中出现、供上面父类使用的主要类型（业务合约不直接继承）：
+      IERC20, IERC20Metadata, IERC20Errors, IERC20Permit, IERC5267, IERC721Errors, IERC1155Errors
+      library ECDSA, Panic, SafeCast, Math, SignedMath, Bytes, Strings,
+              MessageHashUtils, StorageSlot, ShortStrings
+
+
+五、各合约在做什么（便于对照继承图）
+
+BTCBankTenWeek
+  状态：owner；mapping(IERC20 => WithdrawCube) tokenCubes
+  入口：withdraw(token)
+  规则：调用者必须是 owner；距上次提取至少 7 天；
+        首次取余额的 1/10；之后取 min(上次提取额, 剩余额) + 新增收入的 1/10。
+        收款人是 owner。余额为 0 时返回 false。
+
+BTCBankTenWeekV2
+  在 V1 规则之外增加 withdrawETH() 与 receive()。
+  ERC20 与原生币各自一条 WithdrawCube，互不影响。
+  这是「每周提取」功能的当前版本。V1 仍留在目录中，没有被删除，也没有被 V2 继承。
+
+FixedDepositVault
+  状态：LOCK_DURATION = 3 days；NATIVE = address(0)；mapping(address => uint64) unlockTime
+  入口：receive / depositNative / depositERC20 / withdrawNative / withdrawERC20
+  规则：存款人任意；每次存入把该资产 unlockTime 设为 block.timestamp + 3 days；
+        只有 owner 能在解锁后提取，金额和收款地址由调用参数指定。
+  这是定存功能的源码。同目录 flattened 是它的拍平结果，业务逻辑对齐。
+  项目根目录 FixedDeposit.md 描述的也是这一份。
+
+WWfToken
+  无额外业务函数，只有 ERC20 + EIP-2612 permit。
+  这是代币的当前源码，也是 contracts/ 里提交时间最新的文件。
+
+
+六、使用时怎么选文件
+
+  要部署或改「每周提取」：用 BTCBankTenWeekV2.sol，不要用 BTCBankTenWeek.sol。
+  要部署或改「三日定存」：用 FixedDepositVault.sol。
+    区块浏览器验证、无法解析 import 时，才用 FixedDepositVault_flattened.sol。
+  要部署或改代币：用 WWfToken.sol。
+    不要用 WWfToken_flattened.sol 覆盖它，那份名称还是「参角吐纳」。
