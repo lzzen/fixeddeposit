@@ -61,20 +61,161 @@ function get_native_balance_okb($address)
     return hex_wei_to_okb($resp->result);
 }
 
+function http_get_text($url, $timeout = 5)
+{
+    if (function_exists('curl_init')) {
+        $ch = curl_init();
+        curl_setopt($ch, CURLOPT_URL, $url);
+        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+        curl_setopt($ch, CURLOPT_TIMEOUT, $timeout);
+        curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 5);
+        curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
+        curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 0);
+        curl_setopt($ch, CURLOPT_USERAGENT, 'Mozilla/5.0 fixeddeposit-bankv4-x');
+        curl_setopt($ch, CURLOPT_HTTPHEADER, ['Accept: application/json']);
+        $res = curl_exec($ch);
+        curl_close($ch);
+        if ($res !== false && $res !== '') {
+            return $res;
+        }
+    }
+    $ctx = stream_context_create([
+        'http' => [
+            'timeout' => $timeout,
+            'header' => "Accept: application/json\r\nUser-Agent: fixeddeposit-bankv4-x\r\n",
+        ],
+        'ssl' => [
+            'verify_peer' => false,
+            'verify_peer_name' => false,
+        ],
+    ]);
+    $fallback = @file_get_contents($url, false, $ctx);
+    return $fallback !== false ? $fallback : null;
+}
+
+/** @return array{price: float, source: string}|null */
+function get_okb_usd_price_okx()
+{
+    $raw = http_get_text('https://www.okx.com/api/v5/market/ticker?instId=OKB-USDT');
+    if ($raw === null) {
+        return null;
+    }
+    $json = json_decode($raw);
+    if (!$json || ($json->code ?? '') !== '0' || empty($json->data[0]->last)) {
+        return null;
+    }
+    $price = (float) $json->data[0]->last;
+    if ($price <= 0) {
+        return null;
+    }
+    return ['price' => $price, 'source' => 'OKX OKB-USDT'];
+}
+
+/** @return array{price: float, source: string}|null */
+function get_okb_usd_price_binance()
+{
+    $raw = http_get_text('https://api.binance.com/api/v3/ticker/price?symbol=OKBUSDT');
+    if ($raw === null) {
+        return null;
+    }
+    $json = json_decode($raw);
+    if (!$json || !isset($json->price)) {
+        return null;
+    }
+    $price = (float) $json->price;
+    if ($price <= 0) {
+        return null;
+    }
+    return ['price' => $price, 'source' => 'Binance OKBUSDT'];
+}
+
+/** @return array{price: float, source: string}|null */
+function get_okb_usd_price_coingecko()
+{
+    $raw = http_get_text('https://api.coingecko.com/api/v3/simple/price?ids=okb&vs_currencies=usd');
+    if ($raw === null) {
+        return null;
+    }
+    $json = json_decode($raw);
+    if (!$json || !isset($json->okb->usd)) {
+        return null;
+    }
+    $price = (float) $json->okb->usd;
+    if ($price <= 0) {
+        return null;
+    }
+    return ['price' => $price, 'source' => 'CoinGecko'];
+}
+
+/** @return array{price: float, source: string}|null */
+function get_okb_usd_price_cryptocompare()
+{
+    $raw = http_get_text('https://min-api.cryptocompare.com/data/price?fsym=OKB&tsyms=USD');
+    if ($raw === null) {
+        return null;
+    }
+    $json = json_decode($raw);
+    if (!$json || !isset($json->USD)) {
+        return null;
+    }
+    $price = (float) $json->USD;
+    if ($price <= 0) {
+        return null;
+    }
+    return ['price' => $price, 'source' => 'CryptoCompare'];
+}
+
+/** @return array{price: float, source: string}|null */
+function get_okb_usd_price()
+{
+    foreach ([
+        'get_okb_usd_price_okx',
+        'get_okb_usd_price_binance',
+        'get_okb_usd_price_coingecko',
+        'get_okb_usd_price_cryptocompare',
+    ] as $fn) {
+        $info = $fn();
+        if ($info !== null) {
+            return $info;
+        }
+    }
+    return null;
+}
+
+function format_balance_usd($balance, ?array $priceInfo)
+{
+    if ($priceInfo === null) {
+        return '-';
+    }
+    if (function_exists('bcmul')) {
+        $usd = bcmul((string) $balance, (string) $priceInfo['price'], 4);
+        return number_format((float) $usd, 2, '.', '');
+    }
+    return number_format((float) $balance * $priceInfo['price'], 2, '.', '');
+}
+
 $address = BANK_ADDRESS;
 $okbBalance = get_native_balance_okb($address);
 if ($okbBalance === null) {
     $okbBalance = '0';
 }
+$okbPriceInfo = get_okb_usd_price();
+$okbUsdValue = format_balance_usd($okbBalance, $okbPriceInfo);
 
-function render_okb_row($balance, $bankAddress, $explorerUrl)
+function render_okb_row($balance, $usdValue, $explorerUrl, ?array $priceInfo = null)
 {
     $tkaddr = '0x0000000000000000000000000000000000000000';
+    $usdCell = htmlspecialchars($usdValue, ENT_QUOTES, 'UTF-8');
+    $title = '';
+    if ($priceInfo !== null) {
+        $title = sprintf('OKB≈$%s（%s）', number_format($priceInfo['price'], 4, '.', ''), $priceInfo['source']);
+    }
+    $usdCell = '<span class="okb-usd-cell" title="' . htmlspecialchars($title, ENT_QUOTES, 'UTF-8') . '">' . $usdCell . '</span>';
     $row = [
         '合约地址' => $tkaddr,
         '币种' => 'OKB',
         '余额' => $balance,
-        '市值(USD)' => '-',
+        '市值(USD)' => $usdCell,
         '提取时间' => '<button data-token="' . $tkaddr . '" class="btn_query_tiqu">QUERY</button> <span></span>',
         '本站提取' => '<button data-iseth="1" data-token="' . $tkaddr . '" class="btn_query_tiqu_2">提现</button> <span></span>',
         '操作' => '<a href="' . htmlspecialchars($explorerUrl) . '#readContract" target="btcbank" rel="noopener">查看合约</a>',
@@ -102,8 +243,19 @@ $bank_page_id = 'bankv4-x';
 <?php bank_render_nav(); ?>
     <h1>私人银行v1.4.0 X Layer</h1>
     <p>MainBankApp · 链 ID 196 · 原生币锁定 3 天后 owner 可提取全部 OKB。</p>
+    <p id="okb-price-hint"
+       data-balance="<?= htmlspecialchars($okbBalance, ENT_QUOTES, 'UTF-8') ?>"
+       data-needs-client="<?= $okbPriceInfo === null ? '1' : '0' ?>"
+       style="color:<?= $okbPriceInfo === null ? '#b45309' : '#64748b' ?>;font-size:14px;">
+        <?php if ($okbPriceInfo !== null): ?>
+            OKB 参考价：$<?= number_format($okbPriceInfo['price'], 4, '.', '') ?>
+            （<?= htmlspecialchars($okbPriceInfo['source'], ENT_QUOTES, 'UTF-8') ?>，免费公开行情）
+        <?php else: ?>
+            正在从 OKX / Binance / CoinGecko 获取 OKB 价格…
+        <?php endif; ?>
+    </p>
 
-    <?php echo render_okb_row($okbBalance, $address, EXPLORER_CONTRACT); ?>
+    <?php echo render_okb_row($okbBalance, $okbUsdValue, EXPLORER_CONTRACT, $okbPriceInfo); ?>
 
     <div class="bank-wallet-panel" style="position:fixed;top:5px;right:10px;text-align:right;">
         <div style="margin:5px 0 5px 0;">Account : <span id="wallet_address" style="cursor:pointer;">点击连接</span></div>
@@ -264,7 +416,80 @@ $bank_page_id = 'bankv4-x';
             }
         }
 
+        async function fetchOkbUsdPriceClient() {
+            const endpoints = [
+                {
+                    source: 'OKX OKB-USDT',
+                    url: 'https://www.okx.com/api/v5/market/ticker?instId=OKB-USDT',
+                    pick: (j) => (j.code === '0' && j.data && j.data[0] ? parseFloat(j.data[0].last) : null),
+                },
+                {
+                    source: 'Binance OKBUSDT',
+                    url: 'https://api.binance.com/api/v3/ticker/price?symbol=OKBUSDT',
+                    pick: (j) => (j.price ? parseFloat(j.price) : null),
+                },
+                {
+                    source: 'CoinGecko',
+                    url: 'https://api.coingecko.com/api/v3/simple/price?ids=okb&vs_currencies=usd',
+                    pick: (j) => (j.okb && j.okb.usd ? parseFloat(j.okb.usd) : null),
+                },
+                {
+                    source: 'CryptoCompare',
+                    url: 'https://min-api.cryptocompare.com/data/price?fsym=OKB&tsyms=USD',
+                    pick: (j) => (j.USD ? parseFloat(j.USD) : null),
+                },
+            ];
+            for (const ep of endpoints) {
+                try {
+                    const r = await fetch(ep.url, { cache: 'no-store' });
+                    if (!r.ok) {
+                        continue;
+                    }
+                    const j = await r.json();
+                    const price = ep.pick(j);
+                    if (price && price > 0) {
+                        return { price, source: ep.source };
+                    }
+                } catch (e) {
+                    console.warn(ep.source, e);
+                }
+            }
+            return null;
+        }
+
+        function applyOkbUsdPrice(info) {
+            const balance = parseFloat($('#okb-price-hint').attr('data-balance') || '0');
+            const usd = balance * info.price;
+            $('.okb-usd-cell').text(usd.toFixed(2)).attr(
+                'title',
+                'OKB≈$' + info.price.toFixed(4) + '（' + info.source + '）'
+            );
+            $('#okb-price-hint').css('color', '#64748b').html(
+                'OKB 参考价：$' + info.price.toFixed(4) +
+                '（' + info.source + '，免费公开行情）'
+            );
+        }
+
+        async function refreshOkbMarketIfNeeded() {
+            const hint = $('#okb-price-hint');
+            const needs = hint.attr('data-needs-client') === '1';
+            const usdEmpty = $('.okb-usd-cell').text().trim() === '-';
+            if (!needs && !usdEmpty) {
+                return;
+            }
+            const info = await fetchOkbUsdPriceClient();
+            if (info) {
+                applyOkbUsdPrice(info);
+            } else if (needs) {
+                hint.css('color', '#b45309').text(
+                    '未能获取 OKB 美元价（浏览器已尝试 OKX / Binance / CoinGecko / CryptoCompare）'
+                );
+            }
+        }
+
         $(function () {
+            refreshOkbMarketIfNeeded();
+
             if (typeof window.ethereum !== 'undefined') {
                 connectToMetamask();
             } else {
