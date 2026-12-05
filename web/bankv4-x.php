@@ -237,11 +237,124 @@ $bank_page_id = 'bankv4-x';
     <script src="jquery.min.js"></script>
     <script src="ethers.umd.min.js" type="application/javascript"></script>
     <title>私人银行v1.4.0 X Layer</title>
+    <style>
+        .bank-page-title {
+            position: relative;
+            z-index: 5;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            flex-wrap: wrap;
+        }
+        .copy-contract {
+            position: relative;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            width: 30px;
+            height: 30px;
+            padding: 0;
+            border: 1px solid #cbd5e1;
+            border-radius: 6px;
+            background: #f8fafc;
+            color: #334155;
+            cursor: pointer;
+        }
+        .copy-contract:hover,
+        .copy-contract:focus-visible {
+            background: #e2e8f0;
+            color: #0f172a;
+            outline: none;
+        }
+        .copy-contract-tip {
+            display: none;
+            position: absolute;
+            right: 0;
+            top: calc(100% + 8px);
+            padding: 4px 8px;
+            background: #0f172a;
+            color: #fff;
+            font-size: 12px;
+            font-weight: 500;
+            line-height: 1.4;
+            font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+            white-space: nowrap;
+            border-radius: 4px;
+            z-index: 20;
+            pointer-events: none;
+        }
+        .copy-contract:hover .copy-contract-tip,
+        .copy-contract:focus-visible .copy-contract-tip {
+            display: block;
+        }
+        .copy-toast {
+            font-size: 13px;
+            font-weight: 600;
+            color: #047857;
+            opacity: 0;
+        }
+        .copy-toast.is-visible {
+            opacity: 1;
+        }
+    </style>
 </head>
 
 <body>
 <?php bank_render_nav(); ?>
-    <h1>私人银行v1.4.0 X Layer</h1>
+    <h1 class="bank-page-title">
+        私人银行v1.4.0 X Layer
+        <button type="button" class="copy-contract" id="copy-contract" data-address="<?= htmlspecialchars(BANK_ADDRESS, ENT_QUOTES, 'UTF-8') ?>" aria-label="复制合约地址" aria-describedby="copy-contract-tip">
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+                <rect x="8" y="8" width="12" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="2"></rect>
+                <path d="M6 16H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"></path>
+            </svg>
+            <span class="copy-contract-tip" id="copy-contract-tip" role="tooltip"><?= htmlspecialchars(BANK_ADDRESS, ENT_QUOTES, 'UTF-8') ?></span>
+        </button>
+        <span class="copy-toast" id="copy-toast" aria-live="polite"></span>
+    </h1>
+    <script>
+        (function () {
+            var button = document.getElementById('copy-contract');
+            var toast = document.getElementById('copy-toast');
+            var hideTimer = null;
+            if (!button || !toast) return;
+
+            function showToast(message) {
+                toast.textContent = message;
+                toast.classList.add('is-visible');
+                if (hideTimer) clearTimeout(hideTimer);
+                hideTimer = setTimeout(function () {
+                    toast.classList.remove('is-visible');
+                }, 2400);
+            }
+
+            function copyWithFallback(address) {
+                var input = document.createElement('textarea');
+                input.value = address;
+                input.setAttribute('readonly', '');
+                input.style.position = 'fixed';
+                input.style.left = '-9999px';
+                document.body.appendChild(input);
+                input.select();
+                var ok = document.execCommand('copy');
+                document.body.removeChild(input);
+                if (!ok) throw new Error('copy failed');
+            }
+
+            button.addEventListener('click', function () {
+                var address = button.getAttribute('data-address') || '';
+                var done = function () { showToast('已复制'); };
+                var fail = function () { showToast('复制失败'); };
+                if (navigator.clipboard && window.isSecureContext) {
+                    navigator.clipboard.writeText(address).then(done, function () {
+                        try { copyWithFallback(address); done(); } catch (err) { fail(); }
+                    });
+                    return;
+                }
+                try { copyWithFallback(address); done(); } catch (err) { fail(); }
+            });
+        })();
+    </script>
     <p>MainBankApp · 链 ID 196 · 原生币锁定 3 天后 owner 可提取全部 OKB。</p>
     <p id="okb-price-hint"
        data-balance="<?= htmlspecialchars($okbBalance, ENT_QUOTES, 'UTF-8') ?>"
