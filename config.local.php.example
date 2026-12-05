@@ -1,0 +1,6 @@
+<?php
+
+// 复制为仓库根目录的 config.local.php，再填入 Zerion API key。config.local.php 已被 git 忽略。
+return [
+    'zerion_api_key' => '',
+];
