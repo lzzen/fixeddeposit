@@ -1018,7 +1018,7 @@ $bank_page_id = 'bankv4-x';
 <head>
     <script src="jquery.min.js"></script>
     <script src="ethers.umd.min.js" type="application/javascript"></script>
-    <title>私人银行v1.4.0 X Layer</title>
+    <title>十周银行v1.4.0 X Layer</title>
     <style>
         .bank-page-title {
             position: relative;
@@ -1084,7 +1084,7 @@ $bank_page_id = 'bankv4-x';
 <body>
 <?php bank_render_nav(); ?>
     <h1 class="bank-page-title">
-        私人银行v1.4.0 X Layer
+        十周银行v1.4.0 X Layer
         <button type="button" class="copy-contract" id="copy-contract" data-address="<?= htmlspecialchars(BANK_ADDRESS, ENT_QUOTES, 'UTF-8') ?>" aria-label="复制合约地址" aria-describedby="copy-contract-tip">
             <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
                 <rect x="8" y="8" width="12" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="2"></rect>
@@ -1137,7 +1137,7 @@ $bank_page_id = 'bankv4-x';
             });
         })();
     </script>
-    <p>TenWeekBankV2 · 链 ID 196 · owner 每周可对该资产提取一次（约为当周增量的 1/10）。</p>
+    <p>TenWeekBankV2 · 链 ID 196 · owner 每周可对该资产提取一次（约为上次存入后存量的 1/10）。</p>
     <p id="okb-price-hint"
        data-balance="<?= htmlspecialchars($okbBalance, ENT_QUOTES, 'UTF-8') ?>"
        data-needs-client="<?= $okbPriceInfo === null ? '1' : '0' ?>"
