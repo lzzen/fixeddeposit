@@ -134,6 +134,82 @@ function render($usdcBalance)
     return $html;
 }
 
+const ARB_RPC = 'https://arb1.arbitrum.io/rpc';
+
+function arb_rpc(string $method, array $params)
+{
+    $ch = curl_init();
+    curl_setopt_array($ch, [
+        CURLOPT_URL => ARB_RPC,
+        CURLOPT_POST => true,
+        CURLOPT_POSTFIELDS => json_encode([
+            'jsonrpc' => '2.0',
+            'id' => 1,
+            'method' => $method,
+            'params' => $params,
+        ]),
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
+        CURLOPT_TIMEOUT => 15,
+        CURLOPT_CONNECTTIMEOUT => 5,
+        CURLOPT_SSL_VERIFYPEER => true,
+    ]);
+    $res = curl_exec($ch);
+    curl_close($ch);
+    if ($res === false || $res === '') {
+        return null;
+    }
+    $json = json_decode($res);
+    return is_object($json) ? ($json->result ?? null) : null;
+}
+
+function arb_chain_now(): ?int
+{
+    $block = arb_rpc('eth_getBlockByNumber', ['latest', false]);
+    if (!is_object($block) || !isset($block->timestamp)) {
+        return null;
+    }
+    return (int) hexdec($block->timestamp);
+}
+
+function arb_cube_status(string $token): array
+{
+    global $address;
+    $token = strtolower(trim($token));
+    if (!preg_match('/^0x[0-9a-f]{40}$/', $token)) {
+        return ['ok' => false, 'text' => '查询失败'];
+    }
+    $data = '0x5719c063' . str_pad(substr($token, 2), 64, '0', STR_PAD_LEFT);
+    $raw = arb_rpc('eth_call', [['to' => $address, 'data' => $data], 'latest']);
+    $chainNow = arb_chain_now();
+    if (!is_string($raw) || strlen($raw) < 66 || $chainNow === null) {
+        return ['ok' => false, 'text' => '查询失败'];
+    }
+    $lastWithdraw = (int) hexdec(substr($raw, 2, 64));
+    $unlockAt = $lastWithdraw + 86400 * 7;
+    if ($chainNow >= $unlockAt) {
+        $text = '能';
+    } else {
+        $left = $unlockAt - $chainNow;
+        $text = intdiv($left, 86400) . '天'
+            . intdiv($left % 86400, 3600) . '小时'
+            . intdiv($left % 3600, 60) . '分钟';
+    }
+    return [
+        'ok' => true,
+        'lastWithdrawTime' => $lastWithdraw,
+        'unlockAt' => $unlockAt,
+        'chainNow' => $chainNow,
+        'text' => $text,
+    ];
+}
+
+if (isset($_GET['cube'])) {
+    header('Content-Type: application/json; charset=utf-8');
+    echo json_encode(arb_cube_status((string) $_GET['cube']), JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
 require_once __DIR__ . '/includes/bank_common.php';
 $bank_page_id = 'bankv4-arb';
 
@@ -335,25 +411,14 @@ $bank_page_id = 'bankv4-arb';
 
 
             $('.btn_query_tiqu').click(function() {
-                var tokenAddr = $(this).attr('data-token');
-                console.log(tokenAddr);
-
-                var Token = new ethers.Contract(BANK_ADDRESS, Abi, provider);
-                Token.tokenCubes(tokenAddr).then(res => {
-                    let lastWithdrawTime = res[0];
-                    var timestamp = Date.parse(new Date()) / 1000;
-                    let period = 86400 * 7;
-                    if (lastWithdrawTime + period < timestamp) {
-                        $(this).next('span').text('能');
-                    } else {
-                        let lefttime = lastWithdrawTime + period - timestamp;
-                        let leftword = Math.floor(lefttime / 86400) + '天' +
-                            Math.floor(lefttime % 86400 / 3600) + '小时' +
-                            Math.floor(lefttime % 86400 % 3600 / 60) + '分钟';
-
-                        $(this).next('span').text(leftword);
-                    }
-                });
+                var $btn = $(this);
+                var $out = $btn.next('span');
+                var tokenAddr = $btn.attr('data-token');
+                $out.text('…');
+                fetch('bankv4-arb.php?cube=' + encodeURIComponent(tokenAddr), { cache: 'no-store' })
+                    .then(function (res) { return res.json(); })
+                    .then(function (data) { $out.text((data && data.text) ? data.text : '查询失败'); })
+                    .catch(function () { $out.text('查询失败'); });
             })
             $('.btn_query_tiqu_2').click(function() {
                 if(!window.ethereum){
