@@ -883,6 +883,52 @@ function build_xlayer_portfolio(string $address, string $explorerUrl): array
     ];
 }
 
+function format_chain_left(int $unlockAt, int $chainNow): string
+{
+    if ($chainNow >= $unlockAt) {
+        return '能';
+    }
+    $left = $unlockAt - $chainNow;
+    return intdiv($left, 86400) . '天'
+        . intdiv($left % 86400, 3600) . '小时'
+        . intdiv($left % 3600, 60) . '分钟';
+}
+
+function xlayer_chain_now(): ?int
+{
+    $items = xlayer_rpc_batch_retry([['eth_getBlockByNumber', ['latest', false]]]);
+    if ($items === null || !isset($items[0]->result->timestamp)) {
+        return null;
+    }
+    return (int) hexdec($items[0]->result->timestamp);
+}
+
+function xlayer_unlock_status(string $asset): array
+{
+    $asset = strtolower(trim($asset));
+    if (!preg_match('/^0x[0-9a-f]{40}$/', $asset)) {
+        return ['ok' => false, 'text' => '查询失败'];
+    }
+    $raw = xlayer_eth_call(BANK_ADDRESS, '0x76b467b7' . str_repeat('0', 24) . substr($asset, 2));
+    $chainNow = xlayer_chain_now();
+    if ($raw === null || $chainNow === null) {
+        return ['ok' => false, 'text' => '查询失败'];
+    }
+    $unlockAt = (int) hexdec($raw);
+    return [
+        'ok' => true,
+        'unlockAt' => $unlockAt,
+        'chainNow' => $chainNow,
+        'text' => format_chain_left($unlockAt, $chainNow),
+    ];
+}
+
+if (isset($_GET['unlock'])) {
+    header('Content-Type: application/json; charset=utf-8');
+    echo json_encode(xlayer_unlock_status((string) $_GET['unlock']), JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
 $built = build_xlayer_portfolio(BANK_ADDRESS, EXPLORER_CONTRACT);
 $address = BANK_ADDRESS;
 $okbBalance = $built['okbBalance'];
@@ -1300,20 +1346,13 @@ $bank_page_id = 'bankv4-x';
 
             $('.btn_query_tiqu').click(function () {
                 const $btn = $(this);
+                const $out = $btn.next('span');
                 const tokenAddr = $btn.attr('data-token');
-                const vault = new ethers.Contract(BANK_ADDRESS, Abi, readProvider);
-                vault.unlockTime(tokenAddr).then((unlockAt) => {
-                    const ts = unlockAt.toNumber();
-                    const now = Math.floor(Date.now() / 1000);
-                    if (ts === 0) {
-                        $btn.next('span').text('未存入');
-                    } else {
-                        $btn.next('span').text(formatLeft(ts, now));
-                    }
-                }).catch((err) => {
-                    console.error(err);
-                    $btn.next('span').text('查询失败');
-                });
+                $out.text('…');
+                fetch('bankv4-x.php?unlock=' + encodeURIComponent(tokenAddr), { cache: 'no-store' })
+                    .then(function (res) { return res.json(); })
+                    .then(function (data) { $out.text((data && data.text) ? data.text : '查询失败'); })
+                    .catch(function () { $out.text('查询失败'); });
             });
 
             $('.btn_query_tiqu_2').click(function () {
