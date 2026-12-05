@@ -6,11 +6,11 @@ import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 
-/// @title MainBankApp is alias of FixedDepositVault
+/// @title FixedDepositVault 定投？
 /// @notice A simple 3-day timelocked vault for BNB (native) and ERC20 on BSC.
 ///         Anyone can deposit; only the owner can withdraw after unlock.
 /// @dev Each asset has its own unlock time. Every deposit resets that asset's unlock to now + 3 days.
-contract MainBankApp is Ownable, ReentrancyGuard {
+contract FixedDepositVault is Ownable, ReentrancyGuard {
     using SafeERC20 for IERC20;
 
     uint64 public constant LOCK_DURATION = 3 days;
