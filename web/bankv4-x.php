@@ -587,6 +587,155 @@ function render_asset_table(array $rows): string
     return $html;
 }
 
+function local_config(): array
+{
+    static $loaded = false;
+    static $config = [];
+    if ($loaded) {
+        return $config;
+    }
+    $loaded = true;
+    $path = dirname(__DIR__) . '/config.local.php';
+    if (!is_file($path)) {
+        return $config;
+    }
+    $data = include $path;
+    if (is_array($data)) {
+        $config = $data;
+    }
+    return $config;
+}
+
+function zerion_api_key(): string
+{
+    return trim((string) (local_config()['zerion_api_key'] ?? ''));
+}
+
+function http_get_status(string $url, array $headers, int $timeout = 15): array
+{
+    $ch = curl_init();
+    curl_setopt_array($ch, [
+        CURLOPT_URL => $url,
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_TIMEOUT => $timeout,
+        CURLOPT_CONNECTTIMEOUT => 5,
+        CURLOPT_HTTPHEADER => $headers,
+        CURLOPT_SSL_VERIFYPEER => true,
+    ]);
+    $res = curl_exec($ch);
+    $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    curl_close($ch);
+    return [$code, $res === false ? '' : $res];
+}
+
+/** @return array{okbBalance:string,okbPrice:?array,html:string}|null */
+function zerion_portfolio(string $address, string $explorerUrl): ?array
+{
+    $key = zerion_api_key();
+    if ($key === '') {
+        return null;
+    }
+    $query = http_build_query([
+        'filter[chain_ids]' => 'okbchain',
+        'filter[position_types]' => 'wallet',
+        'filter[trash]' => 'only_non_trash',
+        'currency' => 'usd',
+        'sort' => 'value',
+    ]);
+    $url = 'https://api.zerion.io/v1/wallets/' . rawurlencode($address) . '/positions/?' . $query;
+    [$code, $raw] = http_get_status($url, [
+        'Accept: application/json',
+        'Authorization: Basic ' . base64_encode($key . ':'),
+    ], 15);
+    $json = json_decode($raw);
+    if ($code !== 200 || !is_object($json) || !is_array($json->data ?? null)) {
+        return null;
+    }
+
+    $native = '0x0000000000000000000000000000000000000000';
+    $nativeRow = null;
+    $held = [];
+    foreach ($json->data as $item) {
+        $attr = $item->attributes ?? null;
+        $info = $attr->fungible_info ?? null;
+        $qty = $attr->quantity ?? null;
+        if (!is_object($attr) || !is_object($qty)) {
+            continue;
+        }
+        $rawAmount = (string) ($qty->int ?? '');
+        if ($rawAmount === '' || !preg_match('/^\d+$/', $rawAmount) || bccomp($rawAmount, '0') !== 1) {
+            continue;
+        }
+        $decimals = (int) ($qty->decimals ?? 18);
+        if ($decimals < 0 || $decimals > 36) {
+            $decimals = 18;
+        }
+        $token = $native;
+        foreach ($info->implementations ?? [] as $impl) {
+            if (($impl->chain_id ?? '') !== 'okbchain') {
+                continue;
+            }
+            $implAddress = strtolower((string) ($impl->address ?? ''));
+            if (preg_match('/^0x[0-9a-f]{40}$/', $implAddress)) {
+                $token = $implAddress;
+            }
+            break;
+        }
+        $symbol = trim((string) ($info->symbol ?? ''));
+        if ($symbol === '') {
+            $symbol = $token === $native ? 'OKB' : (substr($token, 0, 6) . '…' . substr($token, -4));
+        }
+        $price = is_numeric($attr->price ?? null) ? (float) $attr->price : 0.0;
+        $priceInfo = $price > 0 ? ['price' => $price, 'source' => 'Zerion'] : null;
+        $amount = format_token_amount($rawAmount, $decimals);
+        $row = [
+            'token' => $token,
+            'symbol' => $symbol,
+            'amount' => $amount,
+            'raw' => $rawAmount,
+            'native' => $token === $native,
+            'price' => $priceInfo,
+            'usd' => is_numeric($attr->value ?? null) ? (float) $attr->value : 0.0,
+        ];
+        if ($row['native'] && $nativeRow === null) {
+            $nativeRow = $row;
+        } else {
+            $held[] = $row;
+        }
+    }
+    usort($held, function ($a, $b) {
+        return $b['usd'] <=> $a['usd'];
+    });
+
+    $okbPrice = $nativeRow['price'] ?? get_okb_usd_price();
+    $okbBalance = $nativeRow['amount'] ?? '0.000000';
+    $okbRaw = $nativeRow['raw'] ?? '0';
+    if ($nativeRow === null) {
+        $rpcRaw = xlayer_native_raw($address);
+        if ($rpcRaw !== null) {
+            $okbRaw = $rpcRaw;
+            $okbBalance = format_token_amount($rpcRaw, 18);
+        }
+    }
+    $rows = [asset_table_row($native, 'OKB', $okbBalance, $okbRaw, true, $okbPrice, $explorerUrl)];
+    foreach ($held as $asset) {
+        $rows[] = asset_table_row(
+            $asset['token'],
+            $asset['symbol'],
+            $asset['amount'],
+            $asset['raw'],
+            false,
+            $asset['price'],
+            $explorerUrl
+        );
+    }
+    return [
+        'okbBalance' => $okbBalance,
+        'okbPrice' => $okbPrice,
+        'html' => render_asset_table($rows),
+    ];
+}
+
 function xlayerscan_down_path(): string
 {
     return sys_get_temp_dir() . '/fixeddeposit-xlayerscan-down';
@@ -694,6 +843,10 @@ function portfolio_held_tokens(string $address): array
 
 function build_xlayer_portfolio(string $address, string $explorerUrl): array
 {
+    $fromZerion = zerion_portfolio($address, $explorerUrl);
+    if ($fromZerion !== null) {
+        return $fromZerion;
+    }
     $nativeRaw = xlayer_native_raw($address);
     if ($nativeRaw === null) {
         $nativeRaw = '0';
