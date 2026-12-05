@@ -1,7 +1,7 @@
 <?php
 
 const XLAYER_RPC = 'https://rpc.xlayer.tech';
-const BANK_ADDRESS = '0xD7349e91868Ce73401b584000f04fcc087296DdB';
+const BANK_ADDRESS = '0x027d2c19A52957F9ed9aC0397e13b56B3FBE8F90';
 const OWNER_ADDRESS = '0x31F19aE6248dd80E2C6d2eB26552D5AA089F10d5';
 const EXPLORER_CONTRACT = 'https://www.okx.com/web3/explorer/xlayer/address/' . BANK_ADDRESS;
 
@@ -903,24 +903,98 @@ function xlayer_chain_now(): ?int
     return (int) hexdec($items[0]->result->timestamp);
 }
 
-function xlayer_unlock_status(string $asset): array
+function xlayer_contract_asset_balance_raw(string $asset): ?string
 {
     $asset = strtolower(trim($asset));
-    if (!preg_match('/^0x[0-9a-f]{40}$/', $asset)) {
-        return ['ok' => false, 'text' => '查询失败'];
+    $native = '0x0000000000000000000000000000000000000000';
+    if ($asset === $native) {
+        return xlayer_native_raw(BANK_ADDRESS);
     }
-    $raw = xlayer_eth_call(BANK_ADDRESS, '0x76b467b7' . str_repeat('0', 24) . substr($asset, 2));
-    $chainNow = xlayer_chain_now();
-    if ($raw === null || $chainNow === null) {
-        return ['ok' => false, 'text' => '查询失败'];
+    $holder = str_pad(substr(BANK_ADDRESS, 2), 64, '0', STR_PAD_LEFT);
+    $rawHex = xlayer_eth_call($asset, '0x70a08231' . $holder);
+    if ($rawHex === null || strlen($rawHex) < 66) {
+        return null;
     }
-    $unlockAt = (int) hexdec($raw);
+    return hex_to_dec_string($rawHex);
+}
+
+function xlayer_raw_amount_is_zero(?string $dec): bool
+{
+    if ($dec === null) {
+        return false;
+    }
+    $trimmed = ltrim($dec, '0');
+    return $trimmed === '';
+}
+
+function xlayer_ten_week_status(string $asset, int $chainNow): ?array
+{
+    $data = '0x5719c063' . str_pad(substr($asset, 2), 64, '0', STR_PAD_LEFT);
+    $raw = xlayer_eth_call(BANK_ADDRESS, $data);
+    if ($raw === null || strlen($raw) < 66) {
+        return null;
+    }
+    $lastWithdraw = (int) hexdec(substr($raw, 2, 64));
+    $unlockAt = $lastWithdraw + 86400 * 7;
     return [
         'ok' => true,
+        'mode' => 'ten_week',
+        'lastWithdrawTime' => $lastWithdraw,
         'unlockAt' => $unlockAt,
         'chainNow' => $chainNow,
         'text' => format_chain_left($unlockAt, $chainNow),
     ];
+}
+
+function xlayer_fixed_deposit_unlock_status(string $asset, int $chainNow): ?array
+{
+    $data = '0x76b467b7' . str_repeat('0', 24) . substr($asset, 2);
+    $raw = xlayer_eth_call(BANK_ADDRESS, $data);
+    if ($raw === null) {
+        return null;
+    }
+    $unlockAt = (int) hexdec($raw);
+    return [
+        'ok' => true,
+        'mode' => 'fixed_deposit',
+        'unlockAt' => $unlockAt,
+        'chainNow' => $chainNow,
+        'text' => format_chain_left($unlockAt, $chainNow),
+    ];
+}
+
+function xlayer_unlock_status(string $asset): array
+{
+    $asset = strtolower(trim($asset));
+    if (!preg_match('/^0x[0-9a-f]{40}$/', $asset)) {
+        return ['ok' => false, 'text' => '代币地址无效'];
+    }
+    $chainNow = xlayer_chain_now();
+    if ($chainNow === null) {
+        return ['ok' => false, 'text' => '链上时间查询失败，请稍后重试'];
+    }
+
+    $balanceRaw = xlayer_contract_asset_balance_raw($asset);
+    if ($balanceRaw === null) {
+        return ['ok' => false, 'text' => '余额查询失败，请稍后重试'];
+    }
+    if (xlayer_raw_amount_is_zero($balanceRaw)) {
+        return [
+            'ok' => true,
+            'text' => '合约内该资产余额为 0',
+            'chainNow' => $chainNow,
+            'balance' => '0',
+        ];
+    }
+
+    $status = xlayer_ten_week_status($asset, $chainNow);
+    if ($status === null) {
+        $status = xlayer_fixed_deposit_unlock_status($asset, $chainNow);
+    }
+    if ($status === null) {
+        return ['ok' => false, 'text' => '查询失败（请确认合约地址与 TenWeekBankV2 / 定存金库类型一致）'];
+    }
+    return $status;
 }
 
 if (isset($_GET['unlock'])) {
@@ -1063,7 +1137,7 @@ $bank_page_id = 'bankv4-x';
             });
         })();
     </script>
-    <p>MainBankApp · 链 ID 196 · 原生币锁定 3 天后 owner 可提取全部 OKB。</p>
+    <p>TenWeekBankV2 · 链 ID 196 · owner 每周可对该资产提取一次（约为当周增量的 1/10）。</p>
     <p id="okb-price-hint"
        data-balance="<?= htmlspecialchars($okbBalance, ENT_QUOTES, 'UTF-8') ?>"
        data-needs-client="<?= $okbPriceInfo === null ? '1' : '0' ?>"
@@ -1109,13 +1183,9 @@ $bank_page_id = 'bankv4-x';
         var provider = null;
         var readProvider = new ethers.providers.JsonRpcProvider('<?=XLAYER_RPC?>');
 
-        var Abi = [
-            'function owner() view returns (address)',
-            'function unlockTime(address asset) view returns (uint64)',
-            'function withdrawNative(address payable to, uint256 amount)',
-            'function withdrawERC20(address token, address to, uint256 amount)',
-            'function NATIVE() view returns (address)'
-        ];
+        var Abi = [{"inputs":[],"stateMutability":"payable","type":"constructor"},{"inputs":[],"name":"owner","outputs":[{"internalType":"address payable","name":"","type":"address"}],"stateMutability":"view","type":"function"},{"inputs":[{"internalType":"contract IERC20","name":"","type":"address"}],"name":"tokenCubes","outputs":[{"internalType":"uint32","name":"lastWithdrawTime","type":"uint32"},{"internalType":"uint256","name":"withdrawAmount","type":"uint256"},{"internalType":"uint256","name":"newIncomeAmount","type":"uint256"},{"internalType":"uint256","name":"leftAmount","type":"uint256"}],"stateMutability":"view","type":"function"},{"inputs":[{"internalType":"address","name":"token_","type":"address"}],"name":"withdraw","outputs":[{"internalType":"bool","name":"","type":"bool"}],"stateMutability":"nonpayable","type":"function"},{"inputs":[],"name":"withdrawETH","outputs":[{"internalType":"bool","name":"","type":"bool"}],"stateMutability":"nonpayable","type":"function"},{"stateMutability":"payable","type":"receive"}];
+
+        const WITHDRAW_PERIOD_SEC = 86400 * 7;
 
         var BANK_ADDRESS = '<?=$address?>';
 
@@ -1351,8 +1421,10 @@ $bank_page_id = 'bankv4-x';
                 $out.text('…');
                 fetch('bankv4-x.php?unlock=' + encodeURIComponent(tokenAddr), { cache: 'no-store' })
                     .then(function (res) { return res.json(); })
-                    .then(function (data) { $out.text((data && data.text) ? data.text : '查询失败'); })
-                    .catch(function () { $out.text('查询失败'); });
+                    .then(function (data) {
+                        $out.text((data && data.text) ? data.text : '查询失败');
+                    })
+                    .catch(function () { $out.text('网络或服务器异常，请重试'); });
             });
 
             $('.btn_query_tiqu_2').click(function () {
@@ -1362,6 +1434,7 @@ $bank_page_id = 'bankv4-x';
                 }
                 const $btn = $(this);
                 const tokenAddr = $btn.attr('data-token');
+                const isETH = $btn.attr('data-iseth');
                 const signer = provider.getSigner();
                 const vaultRead = new ethers.Contract(BANK_ADDRESS, Abi, provider);
                 const vault = vaultRead.connect(signer);
@@ -1378,29 +1451,37 @@ $bank_page_id = 'bankv4-x';
                             return;
                         }
 
-                        const unlockAt = (await vault.unlockTime(tokenAddr)).toNumber();
-                        const now = Math.floor(Date.now() / 1000);
-                        if (unlockAt === 0) {
-                            alert('暂无该资产的存款记录');
-                            return;
-                        }
-                        if (now < unlockAt) {
-                            alert(formatLeft(unlockAt, now) + ' 后可提取');
-                            return;
-                        }
-
                         const amount = ethers.BigNumber.from($btn.attr('data-amount') || '0');
                         if (amount.isZero()) {
-                            alert('余额为 0');
+                            alert('合约内该资产余额为 0，无法提取');
                             return;
                         }
 
-                        const tx = $btn.attr('data-iseth') === '1'
-                            ? await vault.withdrawNative(ownerAddr, amount)
-                            : await vault.withdrawERC20(tokenAddr, ownerAddr, amount);
-                        await tx.wait();
-                        alert('withdraw success');
-                        location.reload();
+                        vault.tokenCubes(tokenAddr).then(async (res) => {
+                            const lastWithdrawTime = ethers.BigNumber.from(res[0]).toNumber();
+                            const timestamp = Math.floor(Date.now() / 1000);
+                            if (lastWithdrawTime + WITHDRAW_PERIOD_SEC < timestamp) {
+                                try {
+                                    const tx = isETH == 1
+                                        ? await vault.withdrawETH()
+                                        : await vault.withdraw(tokenAddr);
+                                    await tx.wait();
+                                    alert('withdraw success');
+                                    location.reload();
+                                } catch (error) {
+                                    console.error('Error:', error);
+                                    alert('Error: ' + (error.reason || error.message));
+                                }
+                            } else {
+                                const lefttime = lastWithdrawTime + WITHDRAW_PERIOD_SEC - timestamp;
+                                alert(
+                                    Math.floor(lefttime / 86400) + '天' +
+                                    Math.floor(lefttime % 86400 / 3600) + '小时' +
+                                    Math.floor(lefttime % 86400 % 3600 / 60) + '分钟' +
+                                    ' 后可提取'
+                                );
+                            }
+                        });
                     } catch (error) {
                         console.error('Error:', error);
                         alert('Error: ' + (error.reason || error.message));
