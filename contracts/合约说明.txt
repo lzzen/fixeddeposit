@@ -1,23 +1,29 @@
 contracts/ 合约说明
 生成依据：源码阅读 + git 提交记录（作者 pozenqi）
-说明日期：2026-12-03
+说明日期：2026-12-05
 
 一、结论（先看这个）
 
+0. 项目主合约（十周银行）：
+   contracts/TenWeekBankV2.sol
+   合约名 TenWeekBankV2，无 import，owner 即部署者。
+   X Layer 页面 web/bankv4-x.php 对应该合约逻辑。
+   部署、改规则、浏览器验证都以这一份为准。
+
 1. 目录里有三条互不继承的产品线，不是“一个合约不断升级”：
-   - 每周提取十分之一：BTCBankTenWeek  ->  BTCBankTenWeekV2（逻辑上的后继，不是 Solidity 继承）
-   - 三日定存金库：FixedDepositVault
+   - 十周银行 / 每周提取十分之一（主产品线）：
+       BTCBankTenWeek（V1，已过时）
+       -> BTCBankTenWeekV2 / TenWeekBankV2（同一套规则，见下）
+   - 三日定存金库（附属）：FixedDepositVault / MainBankApp
    - ERC20 代币：WWfToken
 
-2. 按 git 最后一次改动时间，最新的源文件是：
-   contracts/WWfToken.sol
-   提交 fc0047d，2026-03-26，「部署到Arbitrum链」
-   改动：代币名称/符号从「参角吐纳」改为「永不梭哈」/「Never All-in」
+2. TenWeekBankV2 与 tokens/BTCBankTenWeekV2.sol：
+   业务逻辑一致（withdraw / withdrawETH / tokenCubes），差别只在链上合约名称。
+   新部署请用 contracts/TenWeekBankV2.sol。
+   tokens/BTCBankTenWeekV2.sol 为历史路径，不要再当「主源码」维护。
 
-3. 若问的是「每周提取」这条线的最新版：
-   contracts/BTCBankTenWeekV2.sol
-   提交 c80f8a2，2026-03-19，「支持原生币转账。」
-   它是在 V1 上复制后新增 withdrawETH()，合约之间没有 is 关系。
+3. 代币侧按 git 曾有过较大改动的是 WWfToken.sol（名称「永不梭哈」/ Never All-in）。
+   与十周银行主合约无继承关系。
 
 4. 带 _flattened 后缀的两个文件是把 OpenZeppelin 依赖拍平后的部署副本，
    不是更新的业务版本。其中 WWfToken_flattened.sol 仍停在旧名称「参角吐纳」，
@@ -30,12 +36,13 @@ contracts/ 合约说明
 
 文件                              编译器        首次/末次相关提交              角色
 ------------------------------   ----------   ---------------------------   --------------------------
-FixedDepositVault.sol            ^0.8.20      5b5c60c  2026-03-17 11:42     定存金库源码（最早写的）
-BTCBankTenWeek.sol               ^0.8.17      039c1af  2026-03-17 21:53     每周提取 V1，仅 ERC20
+TenWeekBankV2.sol                ^0.8.17      （十周银行主合约，请以 git 为准）  【主】十周银行，ERC20 + 原生币
+FixedDepositVault.sol            ^0.8.20      5b5c60c  2026-03-17 11:42     定存金库（附属）
+BTCBankTenWeekV2.sol             ^0.8.17      c80f8a2  2026-03-19 00:13     与 TenWeekBankV2 同规则，旧合约名
+BTCBankTenWeek.sol               ^0.8.17      039c1af  2026-03-17 21:53     每周提取 V1，仅 ERC20，已过时
 FixedDepositVault_flattened.sol  ^0.8.20      039c1af  2026-03-17 21:53     金库的拍平副本
 WWfToken_flattened.sol           ^0.8.20      039c1af  2026-03-17 21:53     代币的拍平副本（名称已过时）
-WWfToken.sol                     ^0.8.20      039c1af 后于 fc0047d 2026-03-26  代币源码（目录内最近改动）
-BTCBankTenWeekV2.sol             ^0.8.17      c80f8a2  2026-03-19 00:13     每周提取 V2，ERC20 + 原生币
+WWfToken.sol                     ^0.8.20      039c1af 后于 fc0047d 2026-03-26  代币源码
 
 提交顺序：
   2026-03-17 11:42  5b5c60c  加入 FixedDepositVault.sol
@@ -49,8 +56,9 @@ BTCBankTenWeekV2.sol             ^0.8.17      c80f8a2  2026-03-19 00:13     每�
 没有 Solidity 继承。三条线各自独立，可以分开部署。
 
                     （无继承，仅功能演进）
-    BTCBankTenWeek.sol  ----------------->  BTCBankTenWeekV2.sol
-         ERC20 每周提取 1/10                  同样规则 + withdrawETH()
+    BTCBankTenWeek.sol  ----------------->  TenWeekBankV2.sol（主）
+         ERC20 每周提取 1/10               同样规则 + withdrawETH()；链上名 TenWeekBankV2
+         （或 tokens/BTCBankTenWeekV2，链上名 BTCBankTenWeekV2）
                                               用 address(0) 记原生币账本
 
     FixedDepositVault.sol
@@ -78,14 +86,15 @@ V1 与 V2 的差异（V2 相对 V1 新增的部分）：
 下面只列出本目录合约声明的父合约，以及拍平文件里能看到的 OpenZeppelin 父类。
 本目录的四个业务合约互不继承。
 
-1) BTCBankTenWeek / BTCBankTenWeekV2
+1) TenWeekBankV2（主）/ BTCBankTenWeek / BTCBankTenWeekV2
 
     （无父合约）
-    contract BTCBankTenWeek
-    contract BTCBankTenWeekV2
+    contract TenWeekBankV2          <- 主合约，contracts/TenWeekBankV2.sol
+    contract BTCBankTenWeek         <- V1，仅 ERC20
+    contract BTCBankTenWeekV2       <- 与 TenWeekBankV2 同逻辑，不同合约名
 
     各自在文件内声明了一份精简 interface IERC20，没有 import。
-    V2 不是 V1 的子合约，存储布局虽相似，但是两份独立字节码。
+    V2 不是 V1 的子合约，存储布局虽相似，但是独立字节码。
 
 2) FixedDepositVault
 
@@ -155,10 +164,14 @@ BTCBankTenWeek
         首次取余额的 1/10；之后取 min(上次提取额, 剩余额) + 新增收入的 1/10。
         收款人是 owner。余额为 0 时返回 false。
 
-BTCBankTenWeekV2
+TenWeekBankV2（十周银行，主合约）
   在 V1 规则之外增加 withdrawETH() 与 receive()。
   ERC20 与原生币各自一条 WithdrawCube，互不影响。
-  这是「每周提取」功能的当前版本。V1 仍留在目录中，没有被删除，也没有被 V2 继承。
+  入口：withdraw(token_) / withdrawETH()；查询：tokenCubes(资产地址)，原生币用 address(0)。
+  与 tokens/BTCBankTenWeekV2.sol 规则相同，部署与文档以本文件为准。
+
+BTCBankTenWeekV2
+  同上规则，链上合约名为 BTCBankTenWeekV2，历史文件，勿与新部署混用。
 
 FixedDepositVault
   状态：LOCK_DURATION = 3 days；NATIVE = address(0)；mapping(address => uint64) unlockTime
@@ -175,8 +188,10 @@ WWfToken
 
 六、使用时怎么选文件
 
-  要部署或改「每周提取」：用 BTCBankTenWeekV2.sol，不要用 BTCBankTenWeek.sol。
-  要部署或改「三日定存」：用 FixedDepositVault.sol。
+  要部署或改「十周银行 / 每周提取」（主合约）：用 contracts/TenWeekBankV2.sol。
+    编译器 ^0.8.17，无构造参数，owner 为部署者。不要用 BTCBankTenWeek.sol（V1）。
+    tokens/BTCBankTenWeekV2.sol 仅在与旧地址验证源码时需要对表合约名。
+  要部署或改「三日定存」（附属）：用 FixedDepositVault.sol 或 MainBankApp.sol。
     区块浏览器验证、无法解析 import 时，才用 FixedDepositVault_flattened.sol。
   要部署或改代币：用 WWfToken.sol。
     不要用 WWfToken_flattened.sol 覆盖它，那份名称还是「参角吐纳」。
