@@ -1,7 +1,7 @@
 <?php
 
 const XLAYER_RPC = 'https://rpc.xlayer.tech';
-const BANK_ADDRESS = '0xD7349e91868Ce73401b584000f04fcc087296DdB';
+const BANK_ADDRESS = '0x027d2c19A52957F9ed9aC0397e13b56B3FBE8F90';
 const OWNER_ADDRESS = '0x31F19aE6248dd80E2C6d2eB26552D5AA089F10d5';
 const EXPLORER_CONTRACT = 'https://www.okx.com/web3/explorer/xlayer/address/' . BANK_ADDRESS;
 
@@ -194,38 +194,820 @@ function format_balance_usd($balance, ?array $priceInfo)
     return number_format((float) $balance * $priceInfo['price'], 2, '.', '');
 }
 
-$address = BANK_ADDRESS;
-$okbBalance = get_native_balance_okb($address);
-if ($okbBalance === null) {
-    $okbBalance = '0';
-}
-$okbPriceInfo = get_okb_usd_price();
-$okbUsdValue = format_balance_usd($okbBalance, $okbPriceInfo);
-
-function render_okb_row($balance, $usdValue, $explorerUrl, ?array $priceInfo = null)
+function http_post_json(string $url, string $body, int $timeout = 25): array
 {
-    $tkaddr = '0x0000000000000000000000000000000000000000';
-    $usdCell = htmlspecialchars($usdValue, ENT_QUOTES, 'UTF-8');
+    $ch = curl_init();
+    curl_setopt_array($ch, [
+        CURLOPT_URL => $url,
+        CURLOPT_POST => true,
+        CURLOPT_POSTFIELDS => $body,
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
+        CURLOPT_TIMEOUT => $timeout,
+        CURLOPT_SSL_VERIFYPEER => true,
+    ]);
+    $res = curl_exec($ch);
+    $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    curl_close($ch);
+    return [$code, $res === false ? '' : $res];
+}
+
+function hex_to_dec_string($hex): string
+{
+    $hex = strtolower((string) $hex);
+    if (str_starts_with($hex, '0x')) {
+        $hex = substr($hex, 2);
+    }
+    $hex = ltrim($hex, '0');
+    if ($hex === '') {
+        return '0';
+    }
+    $dec = '0';
+    foreach (str_split($hex) as $ch) {
+        $dec = bcmul($dec, '16', 0);
+        $dec = bcadd($dec, (string) hexdec($ch), 0);
+    }
+    return $dec;
+}
+
+function format_token_amount(string $raw, int $decimals): string
+{
+    $places = 6;
+    if ($raw === '0') {
+        return '0.' . str_repeat('0', $places);
+    }
+    $scale = bcpow('10', (string) max($decimals, 0), 0);
+    $whole = bcdiv($raw, $scale, 0);
+    if ($decimals <= 0) {
+        return $whole . '.' . str_repeat('0', $places);
+    }
+    $rem = bcmod($raw, $scale);
+    $frac = str_pad($rem, $decimals, '0', STR_PAD_LEFT);
+    $frac = substr($frac, 0, $places);
+    return $whole . '.' . str_pad($frac, $places, '0');
+}
+
+function abi_string(?string $hex): string
+{
+    if (!is_string($hex) || strlen($hex) < 4) {
+        return '';
+    }
+    $h = substr($hex, 2);
+    if (strlen($h) === 64) {
+        $raw = hex2bin($h);
+        return $raw === false ? '' : rtrim($raw, "\x00");
+    }
+    if (strlen($h) < 128) {
+        return '';
+    }
+    $len = hexdec(substr($h, 64, 64));
+    if ($len <= 0 || $len > 128) {
+        return '';
+    }
+    $raw = hex2bin(substr($h, 128, $len * 2));
+    return $raw === false ? '' : $raw;
+}
+
+function xlayer_rpc_error_is_rate_limit($error): bool
+{
+    $msg = strtolower((string) (is_object($error) ? ($error->message ?? '') : $error));
+    return str_contains($msg, 'rate') || str_contains($msg, 'too many');
+}
+
+/** @param array<int, array{0:string,1:array}> $calls */
+function xlayer_rpc_batch_retry(array $calls, int $attempts = 6): ?array
+{
+    $payload = [];
+    foreach ($calls as $i => $call) {
+        $payload[] = [
+            'jsonrpc' => '2.0',
+            'id' => $i,
+            'method' => $call[0],
+            'params' => $call[1],
+        ];
+    }
+    $body = json_encode($payload);
+    for ($try = 0; $try < $attempts; $try++) {
+        [$code, $raw] = http_post_json(XLAYER_RPC, $body, 30);
+        $decoded = json_decode($raw);
+        if ($code === 429 || (is_object($decoded) && isset($decoded->error) && xlayer_rpc_error_is_rate_limit($decoded->error))) {
+            usleep(400000 * ($try + 1));
+            continue;
+        }
+        if (is_object($decoded) && isset($decoded->error)) {
+            return null;
+        }
+        if (!is_array($decoded)) {
+            usleep(300000 * ($try + 1));
+            continue;
+        }
+        $byId = [];
+        $retry = false;
+        foreach ($decoded as $item) {
+            if (!is_object($item) || !isset($item->id)) {
+                $retry = true;
+                break;
+            }
+            if (isset($item->error)) {
+                if (xlayer_rpc_error_is_rate_limit($item->error)) {
+                    $retry = true;
+                    break;
+                }
+                return null;
+            }
+            $byId[(int) $item->id] = $item;
+        }
+        if ($retry) {
+            usleep(400000 * ($try + 1));
+            continue;
+        }
+        $ordered = [];
+        for ($i = 0; $i < count($calls); $i++) {
+            if (!isset($byId[$i]->result)) {
+                return null;
+            }
+            $ordered[] = $byId[$i];
+        }
+        return $ordered;
+    }
+    return null;
+}
+
+function xlayer_block_number(): ?int
+{
+    $items = xlayer_rpc_batch_retry([['eth_blockNumber', []]]);
+    if ($items === null || !isset($items[0]->result)) {
+        return null;
+    }
+    return (int) hexdec($items[0]->result);
+}
+
+function xlayer_code_at(string $address, int $block): ?string
+{
+    $items = xlayer_rpc_batch_retry([['eth_getCode', [$address, '0x' . dechex($block)]]]);
+    if ($items === null || !isset($items[0]->result) || !is_string($items[0]->result)) {
+        return null;
+    }
+    return $items[0]->result;
+}
+
+function xlayer_find_deploy_block(string $address, int $latest): ?int
+{
+    $tip = xlayer_code_at($address, $latest);
+    if ($tip === null) {
+        return null;
+    }
+    if (strlen($tip) <= 2) {
+        return $latest;
+    }
+    $lo = 1;
+    $hi = $latest;
+    while ($lo < $hi) {
+        $mid = intdiv($lo + $hi, 2);
+        $code = xlayer_code_at($address, $mid);
+        if ($code === null) {
+            return null;
+        }
+        if (strlen($code) > 2) {
+            $hi = $mid;
+        } else {
+            $lo = $mid + 1;
+        }
+    }
+    return $lo;
+}
+
+function xlayer_eth_call(string $to, string $data): ?string
+{
+    $items = xlayer_rpc_batch_retry([['eth_call', [['to' => $to, 'data' => $data], 'latest']]]);
+    if ($items === null || !isset($items[0]->result) || !is_string($items[0]->result) || $items[0]->result === '0x') {
+        return null;
+    }
+    return $items[0]->result;
+}
+
+/** @return array{tokens: array<int, string>, lastBlock: int} */
+function xlayer_scan_transfers(string $address, int $fromBlock, int $toBlock): array
+{
+    $topic0 = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
+    $topic2 = '0x' . str_repeat('0', 24) . substr(strtolower($address), 2);
+    $found = [];
+    $cursor = $fromBlock;
+    while ($cursor <= $toBlock) {
+        $calls = [];
+        $batchStart = $cursor;
+        for ($n = 0; $n < 5 && $cursor <= $toBlock; $n++) {
+            $end = min($cursor + 99, $toBlock);
+            $calls[] = ['eth_getLogs', [[
+                'fromBlock' => '0x' . dechex($cursor),
+                'toBlock' => '0x' . dechex($end),
+                'topics' => [$topic0, null, $topic2],
+            ]]];
+            $cursor = $end + 1;
+        }
+        $items = xlayer_rpc_batch_retry($calls);
+        if ($items === null) {
+            return ['tokens' => array_keys($found), 'lastBlock' => $batchStart - 1];
+        }
+        foreach ($items as $item) {
+            foreach ($item->result as $log) {
+                $token = strtolower((string) ($log->address ?? ''));
+                if (preg_match('/^0x[0-9a-f]{40}$/', $token)) {
+                    $found[$token] = true;
+                }
+            }
+        }
+    }
+    return ['tokens' => array_keys($found), 'lastBlock' => $toBlock];
+}
+
+function xlayer_known_tokens(string $address): array
+{
+    @set_time_limit(0);
+    $path = sys_get_temp_dir() . '/fixeddeposit-xlayer-scan.json';
+    $fh = fopen($path, 'c+');
+    if ($fh === false) {
+        return [];
+    }
+    flock($fh, LOCK_EX);
+    $cache = json_decode((string) stream_get_contents($fh), true);
+    if (!is_array($cache) || strtolower((string) ($cache['address'] ?? '')) !== strtolower($address)) {
+        $cache = ['address' => strtolower($address), 'deployBlock' => null, 'lastBlock' => null, 'tokens' => []];
+    }
+    $latest = xlayer_block_number();
+    $tokens = [];
+    foreach ($cache['tokens'] as $token) {
+        $token = strtolower((string) $token);
+        if (preg_match('/^0x[0-9a-f]{40}$/', $token)) {
+            $tokens[$token] = true;
+        }
+    }
+    if ($latest !== null) {
+        if (empty($cache['deployBlock'])) {
+            $deployBlock = xlayer_find_deploy_block($address, $latest);
+            if ($deployBlock !== null) {
+                $cache['deployBlock'] = $deployBlock;
+            }
+        }
+        $from = null;
+        if (!empty($cache['deployBlock'])) {
+            $from = $cache['lastBlock'] === null ? (int) $cache['deployBlock'] : ((int) $cache['lastBlock'] + 1);
+        }
+        if ($from !== null && $from <= $latest) {
+            $scan = xlayer_scan_transfers($address, $from, $latest);
+            foreach ($scan['tokens'] as $token) {
+                $tokens[$token] = true;
+            }
+            $cache['lastBlock'] = $scan['lastBlock'];
+        }
+    }
+    $cache['address'] = strtolower($address);
+    $cache['tokens'] = array_keys($tokens);
+    rewind($fh);
+    ftruncate($fh, 0);
+    fwrite($fh, json_encode($cache));
+    fflush($fh);
+    flock($fh, LOCK_UN);
+    fclose($fh);
+    return $cache['tokens'];
+}
+
+function xlayer_native_raw(string $address): ?string
+{
+    $items = xlayer_rpc_batch_retry([['eth_getBalance', [$address, 'latest']]]);
+    if ($items === null || !isset($items[0]->result)) {
+        return null;
+    }
+    return hex_to_dec_string($items[0]->result);
+}
+
+function token_price_fallback(string $address, string $symbol): ?array
+{
+    $stable = ['USDT', 'USDC', 'DAI', 'USDG'];
+    if (in_array(strtoupper($symbol), $stable, true)) {
+        return ['price' => 1.0, 'source' => '稳定币面值'];
+    }
+    $raw = http_get_text('https://api.dexscreener.com/latest/dex/tokens/' . $address, 8);
+    $json = $raw ? json_decode($raw) : null;
+    if ($json && !empty($json->pairs) && is_array($json->pairs)) {
+        foreach ($json->pairs as $pair) {
+            $price = (float) ($pair->priceUsd ?? 0);
+            if ($price > 0) {
+                return ['price' => $price, 'source' => 'Dexscreener'];
+            }
+        }
+    }
+    if (preg_match('/^[A-Za-z0-9]{2,12}$/', $symbol)) {
+        $inst = strtoupper($symbol) . '-USDT';
+        $ticker = http_get_text('https://www.okx.com/api/v5/market/ticker?instId=' . rawurlencode($inst), 8);
+        $okx = $ticker ? json_decode($ticker) : null;
+        if ($okx && ($okx->code ?? '') === '0' && !empty($okx->data[0]->last)) {
+            $price = (float) $okx->data[0]->last;
+            if ($price > 0) {
+                return ['price' => $price, 'source' => 'OKX ' . $inst];
+            }
+        }
+    }
+    return null;
+}
+
+function get_xlayer_token_usd_prices(array $held): array
+{
+    $map = [];
+    if (!$held) {
+        return $map;
+    }
+    $addrs = [];
+    foreach ($held as $asset) {
+        $addrs[] = $asset['address'];
+    }
+    $url = 'https://api.coingecko.com/api/v3/simple/token_price/x-layer?contract_addresses='
+        . implode(',', $addrs) . '&vs_currencies=usd';
+    $raw = http_get_text($url, 8);
+    $json = $raw ? json_decode($raw) : null;
+    if (is_object($json)) {
+        foreach ($json as $addr => $info) {
+            $price = (float) ($info->usd ?? 0);
+            if ($price > 0) {
+                $map[strtolower((string) $addr)] = ['price' => $price, 'source' => 'CoinGecko'];
+            }
+        }
+    }
+    foreach ($held as $asset) {
+        $key = strtolower($asset['address']);
+        if (isset($map[$key])) {
+            continue;
+        }
+        $fallback = token_price_fallback($asset['address'], $asset['symbol']);
+        if ($fallback !== null) {
+            $map[$key] = $fallback;
+        }
+    }
+    return $map;
+}
+
+function asset_usd_cell(string $value, string $symbol, ?array $priceInfo, bool $native): string
+{
     $title = '';
     if ($priceInfo !== null) {
-        $title = sprintf('OKB≈$%s（%s）', number_format($priceInfo['price'], 4, '.', ''), $priceInfo['source']);
+        $title = sprintf('%s≈$%s（%s）', $symbol, number_format($priceInfo['price'], 4, '.', ''), $priceInfo['source']);
     }
-    $usdCell = '<span class="okb-usd-cell" title="' . htmlspecialchars($title, ENT_QUOTES, 'UTF-8') . '">' . $usdCell . '</span>';
-    $row = [
-        '合约地址' => $tkaddr,
-        '币种' => 'OKB',
-        '余额' => $balance,
-        '市值(USD)' => $usdCell,
-        '提取时间' => '<button data-token="' . $tkaddr . '" class="btn_query_tiqu">QUERY</button> <span></span>',
-        '本站提取' => '<button data-iseth="1" data-token="' . $tkaddr . '" class="btn_query_tiqu_2">提现</button> <span></span>',
-        '操作' => '<a href="' . htmlspecialchars($explorerUrl) . '#readContract" target="btcbank" rel="noopener">查看合约</a>',
+    $class = $native ? ' class="okb-usd-cell"' : '';
+    return '<span' . $class . ' title="' . htmlspecialchars($title, ENT_QUOTES, 'UTF-8') . '">'
+        . htmlspecialchars($value, ENT_QUOTES, 'UTF-8') . '</span>';
+}
+
+function asset_table_row(string $token, string $symbol, string $amount, string $rawAmount, bool $native, ?array $priceInfo, string $explorerUrl): array
+{
+    $tokenEsc = htmlspecialchars($token, ENT_QUOTES, 'UTF-8');
+    $rawEsc = htmlspecialchars($rawAmount, ENT_QUOTES, 'UTF-8');
+    $usd = format_balance_usd($amount, $priceInfo);
+    return [
+        '合约地址' => $tokenEsc,
+        '币种' => htmlspecialchars($symbol, ENT_QUOTES, 'UTF-8'),
+        '余额' => htmlspecialchars($amount, ENT_QUOTES, 'UTF-8'),
+        '市值(USD)' => asset_usd_cell($usd, $symbol, $priceInfo, $native),
+        '提取时间' => '<button data-token="' . $tokenEsc . '" class="btn_query_tiqu">QUERY</button> <span></span>',
+        '本站提取' => '<button data-iseth="' . ($native ? '1' : '0') . '" data-token="' . $tokenEsc . '" data-amount="' . $rawEsc . '" class="btn_query_tiqu_2">提现</button> <span></span>',
+        '操作' => '<a href="' . htmlspecialchars($explorerUrl, ENT_QUOTES, 'UTF-8') . '#readContract" target="btcbank" rel="noopener">查看合约</a>',
     ];
+}
+
+function render_asset_table(array $rows): string
+{
+    if (!$rows) {
+        return '<p>未扫描到资产。</p>';
+    }
     $html = '<table>';
-    $html .= '<tr><th>' . implode('</th><th>', array_keys($row)) . '</th></tr>';
-    $html .= '<tr><td>' . implode('</td><td>', array_values($row)) . '</td></tr>';
+    $html .= '<tr><th>' . implode('</th><th>', array_keys($rows[0])) . '</th></tr>';
+    foreach ($rows as $row) {
+        $html .= '<tr><td>' . implode('</td><td>', $row) . '</td></tr>';
+    }
     $html .= '</table>';
     return $html;
 }
+
+function local_config(): array
+{
+    static $loaded = false;
+    static $config = [];
+    if ($loaded) {
+        return $config;
+    }
+    $loaded = true;
+    $path = dirname(__DIR__) . '/config.local.php';
+    if (!is_file($path)) {
+        return $config;
+    }
+    $data = include $path;
+    if (is_array($data)) {
+        $config = $data;
+    }
+    return $config;
+}
+
+function zerion_api_key(): string
+{
+    return trim((string) (local_config()['zerion_api_key'] ?? ''));
+}
+
+function http_get_status(string $url, array $headers, int $timeout = 15): array
+{
+    $ch = curl_init();
+    curl_setopt_array($ch, [
+        CURLOPT_URL => $url,
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_TIMEOUT => $timeout,
+        CURLOPT_CONNECTTIMEOUT => 5,
+        CURLOPT_HTTPHEADER => $headers,
+        CURLOPT_SSL_VERIFYPEER => true,
+    ]);
+    $res = curl_exec($ch);
+    $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    curl_close($ch);
+    return [$code, $res === false ? '' : $res];
+}
+
+/** @return array{okbBalance:string,okbPrice:?array,html:string}|null */
+function zerion_portfolio(string $address, string $explorerUrl): ?array
+{
+    $key = zerion_api_key();
+    if ($key === '') {
+        return null;
+    }
+    $query = http_build_query([
+        'filter[chain_ids]' => 'okbchain',
+        'filter[position_types]' => 'wallet',
+        'filter[trash]' => 'only_non_trash',
+        'currency' => 'usd',
+        'sort' => 'value',
+    ]);
+    $url = 'https://api.zerion.io/v1/wallets/' . rawurlencode($address) . '/positions/?' . $query;
+    [$code, $raw] = http_get_status($url, [
+        'Accept: application/json',
+        'Authorization: Basic ' . base64_encode($key . ':'),
+    ], 15);
+    $json = json_decode($raw);
+    if ($code !== 200 || !is_object($json) || !is_array($json->data ?? null)) {
+        return null;
+    }
+
+    $native = '0x0000000000000000000000000000000000000000';
+    $nativeRow = null;
+    $held = [];
+    foreach ($json->data as $item) {
+        $attr = $item->attributes ?? null;
+        $info = $attr->fungible_info ?? null;
+        $qty = $attr->quantity ?? null;
+        if (!is_object($attr) || !is_object($qty)) {
+            continue;
+        }
+        $rawAmount = (string) ($qty->int ?? '');
+        if ($rawAmount === '' || !preg_match('/^\d+$/', $rawAmount) || bccomp($rawAmount, '0') !== 1) {
+            continue;
+        }
+        $decimals = (int) ($qty->decimals ?? 18);
+        if ($decimals < 0 || $decimals > 36) {
+            $decimals = 18;
+        }
+        $token = $native;
+        foreach ($info->implementations ?? [] as $impl) {
+            if (($impl->chain_id ?? '') !== 'okbchain') {
+                continue;
+            }
+            $implAddress = strtolower((string) ($impl->address ?? ''));
+            if (preg_match('/^0x[0-9a-f]{40}$/', $implAddress)) {
+                $token = $implAddress;
+            }
+            break;
+        }
+        $symbol = trim((string) ($info->symbol ?? ''));
+        if ($symbol === '') {
+            $symbol = $token === $native ? 'OKB' : (substr($token, 0, 6) . '…' . substr($token, -4));
+        }
+        $price = is_numeric($attr->price ?? null) ? (float) $attr->price : 0.0;
+        $priceInfo = $price > 0 ? ['price' => $price, 'source' => 'Zerion'] : null;
+        $amount = format_token_amount($rawAmount, $decimals);
+        $row = [
+            'token' => $token,
+            'symbol' => $symbol,
+            'amount' => $amount,
+            'raw' => $rawAmount,
+            'native' => $token === $native,
+            'price' => $priceInfo,
+            'usd' => is_numeric($attr->value ?? null) ? (float) $attr->value : 0.0,
+        ];
+        if ($row['native'] && $nativeRow === null) {
+            $nativeRow = $row;
+        } else {
+            $held[] = $row;
+        }
+    }
+    usort($held, function ($a, $b) {
+        return $b['usd'] <=> $a['usd'];
+    });
+
+    $okbPrice = $nativeRow['price'] ?? get_okb_usd_price();
+    $okbBalance = $nativeRow['amount'] ?? '0.000000';
+    $okbRaw = $nativeRow['raw'] ?? '0';
+    if ($nativeRow === null) {
+        $rpcRaw = xlayer_native_raw($address);
+        if ($rpcRaw !== null) {
+            $okbRaw = $rpcRaw;
+            $okbBalance = format_token_amount($rpcRaw, 18);
+        }
+    }
+    $rows = [asset_table_row($native, 'OKB', $okbBalance, $okbRaw, true, $okbPrice, $explorerUrl)];
+    foreach ($held as $asset) {
+        $rows[] = asset_table_row(
+            $asset['token'],
+            $asset['symbol'],
+            $asset['amount'],
+            $asset['raw'],
+            false,
+            $asset['price'],
+            $explorerUrl
+        );
+    }
+    return [
+        'okbBalance' => $okbBalance,
+        'okbPrice' => $okbPrice,
+        'html' => render_asset_table($rows),
+    ];
+}
+
+function xlayerscan_down_path(): string
+{
+    return sys_get_temp_dir() . '/fixeddeposit-xlayerscan-down';
+}
+
+/** @return array<int, array{address:string,symbol:string,decimals:int}>|null null when the explorer is unreachable */
+function xlayerscan_tokens(string $address): ?array
+{
+    $down = xlayerscan_down_path();
+    if (is_file($down) && (time() - filemtime($down)) < 600) {
+        return null;
+    }
+    $url = 'https://api.xlayerscan.com/api?' . http_build_query([
+        'module' => 'account',
+        'action' => 'tokentx',
+        'address' => $address,
+        'page' => '1',
+        'offset' => '100',
+        'sort' => 'desc',
+    ]);
+    $raw = http_get_text($url, 8);
+    $json = $raw ? json_decode($raw) : null;
+    if (!is_object($json) || !isset($json->status)) {
+        @touch($down);
+        return null;
+    }
+    @unlink($down);
+    if ((string) $json->status !== '1') {
+        $message = (string) ($json->message ?? '');
+        if (stripos($message, 'No token transfers') !== false) {
+            return [];
+        }
+        @touch($down);
+        return null;
+    }
+    if (!is_array($json->result)) {
+        return [];
+    }
+    $byAddr = [];
+    foreach ($json->result as $tx) {
+        $token = strtolower((string) ($tx->contractAddress ?? ''));
+        if (!preg_match('/^0x[0-9a-f]{40}$/', $token)) {
+            continue;
+        }
+        $decimals = (int) ($tx->tokenDecimal ?? 18);
+        if ($decimals < 0 || $decimals > 36) {
+            $decimals = 18;
+        }
+        $byAddr[$token] = [
+            'address' => $token,
+            'symbol' => trim((string) ($tx->tokenSymbol ?? '')),
+            'decimals' => $decimals,
+        ];
+    }
+    return array_values($byAddr);
+}
+
+function portfolio_held_tokens(string $address): array
+{
+    $pad = str_repeat('0', 24) . substr(strtolower($address), 2);
+    $listed = xlayerscan_tokens($address);
+    $meta = [];
+    if ($listed === null) {
+        foreach (xlayer_known_tokens($address) as $token) {
+            $meta[] = ['address' => $token, 'symbol' => '', 'decimals' => null];
+        }
+    } else {
+        $meta = $listed;
+    }
+    $held = [];
+    foreach ($meta as $item) {
+        $token = $item['address'];
+        $rawHex = xlayer_eth_call($token, '0x70a08231' . $pad);
+        if ($rawHex === null) {
+            continue;
+        }
+        $rawDec = hex_to_dec_string($rawHex);
+        if (bccomp($rawDec, '0') !== 1) {
+            continue;
+        }
+        $symbol = trim((string) $item['symbol']);
+        $decimals = $item['decimals'];
+        if ($symbol === '') {
+            $symbol = trim(abi_string(xlayer_eth_call($token, '0x95d89b41')));
+        }
+        if ($symbol === '') {
+            $symbol = substr($token, 0, 6) . '…' . substr($token, -4);
+        }
+        if ($decimals === null) {
+            $decimalsHex = xlayer_eth_call($token, '0x313ce567');
+            $decimals = is_string($decimalsHex) ? (int) hexdec($decimalsHex) : 18;
+            if ($decimals < 0 || $decimals > 36) {
+                $decimals = 18;
+            }
+        }
+        $held[] = [
+            'address' => $token,
+            'symbol' => $symbol,
+            'raw' => $rawDec,
+            'amount' => format_token_amount($rawDec, $decimals),
+        ];
+    }
+    return $held;
+}
+
+function build_xlayer_portfolio(string $address, string $explorerUrl): array
+{
+    $fromZerion = zerion_portfolio($address, $explorerUrl);
+    if ($fromZerion !== null) {
+        return $fromZerion;
+    }
+    $nativeRaw = xlayer_native_raw($address);
+    if ($nativeRaw === null) {
+        $nativeRaw = '0';
+    }
+    $nativeAmount = format_token_amount($nativeRaw, 18);
+    $okbPrice = get_okb_usd_price();
+    $native = '0x0000000000000000000000000000000000000000';
+
+    $held = portfolio_held_tokens($address);
+    $prices = get_xlayer_token_usd_prices($held);
+    usort($held, function ($a, $b) use ($prices) {
+        $pa = $prices[strtolower($a['address'])]['price'] ?? 0;
+        $pb = $prices[strtolower($b['address'])]['price'] ?? 0;
+        return ((float) $b['amount'] * $pb) <=> ((float) $a['amount'] * $pa);
+    });
+
+    $rows = [asset_table_row($native, 'OKB', $nativeAmount, $nativeRaw, true, $okbPrice, $explorerUrl)];
+    foreach ($held as $asset) {
+        $key = strtolower($asset['address']);
+        $rows[] = asset_table_row(
+            $asset['address'],
+            $asset['symbol'],
+            $asset['amount'],
+            $asset['raw'],
+            false,
+            $prices[$key] ?? null,
+            $explorerUrl
+        );
+    }
+    return [
+        'okbBalance' => $nativeAmount,
+        'okbPrice' => $okbPrice,
+        'html' => render_asset_table($rows),
+    ];
+}
+
+function format_chain_left(int $unlockAt, int $chainNow): string
+{
+    if ($chainNow >= $unlockAt) {
+        return '能';
+    }
+    $left = $unlockAt - $chainNow;
+    return intdiv($left, 86400) . '天'
+        . intdiv($left % 86400, 3600) . '小时'
+        . intdiv($left % 3600, 60) . '分钟';
+}
+
+function xlayer_chain_now(): ?int
+{
+    $items = xlayer_rpc_batch_retry([['eth_getBlockByNumber', ['latest', false]]]);
+    if ($items === null || !isset($items[0]->result->timestamp)) {
+        return null;
+    }
+    return (int) hexdec($items[0]->result->timestamp);
+}
+
+function xlayer_contract_asset_balance_raw(string $asset): ?string
+{
+    $asset = strtolower(trim($asset));
+    $native = '0x0000000000000000000000000000000000000000';
+    if ($asset === $native) {
+        return xlayer_native_raw(BANK_ADDRESS);
+    }
+    $holder = str_pad(substr(BANK_ADDRESS, 2), 64, '0', STR_PAD_LEFT);
+    $rawHex = xlayer_eth_call($asset, '0x70a08231' . $holder);
+    if ($rawHex === null || strlen($rawHex) < 66) {
+        return null;
+    }
+    return hex_to_dec_string($rawHex);
+}
+
+function xlayer_raw_amount_is_zero(?string $dec): bool
+{
+    if ($dec === null) {
+        return false;
+    }
+    $trimmed = ltrim($dec, '0');
+    return $trimmed === '';
+}
+
+function xlayer_ten_week_status(string $asset, int $chainNow): ?array
+{
+    $data = '0x5719c063' . str_pad(substr($asset, 2), 64, '0', STR_PAD_LEFT);
+    $raw = xlayer_eth_call(BANK_ADDRESS, $data);
+    if ($raw === null || strlen($raw) < 66) {
+        return null;
+    }
+    $lastWithdraw = (int) hexdec(substr($raw, 2, 64));
+    $unlockAt = $lastWithdraw + 86400 * 7;
+    return [
+        'ok' => true,
+        'mode' => 'ten_week',
+        'lastWithdrawTime' => $lastWithdraw,
+        'unlockAt' => $unlockAt,
+        'chainNow' => $chainNow,
+        'text' => format_chain_left($unlockAt, $chainNow),
+    ];
+}
+
+function xlayer_fixed_deposit_unlock_status(string $asset, int $chainNow): ?array
+{
+    $data = '0x76b467b7' . str_repeat('0', 24) . substr($asset, 2);
+    $raw = xlayer_eth_call(BANK_ADDRESS, $data);
+    if ($raw === null) {
+        return null;
+    }
+    $unlockAt = (int) hexdec($raw);
+    return [
+        'ok' => true,
+        'mode' => 'fixed_deposit',
+        'unlockAt' => $unlockAt,
+        'chainNow' => $chainNow,
+        'text' => format_chain_left($unlockAt, $chainNow),
+    ];
+}
+
+function xlayer_unlock_status(string $asset): array
+{
+    $asset = strtolower(trim($asset));
+    if (!preg_match('/^0x[0-9a-f]{40}$/', $asset)) {
+        return ['ok' => false, 'text' => '代币地址无效'];
+    }
+    $chainNow = xlayer_chain_now();
+    if ($chainNow === null) {
+        return ['ok' => false, 'text' => '链上时间查询失败，请稍后重试'];
+    }
+
+    $balanceRaw = xlayer_contract_asset_balance_raw($asset);
+    if ($balanceRaw === null) {
+        return ['ok' => false, 'text' => '余额查询失败，请稍后重试'];
+    }
+    if (xlayer_raw_amount_is_zero($balanceRaw)) {
+        return [
+            'ok' => true,
+            'text' => '合约内该资产余额为 0',
+            'chainNow' => $chainNow,
+            'balance' => '0',
+        ];
+    }
+
+    $status = xlayer_ten_week_status($asset, $chainNow);
+    if ($status === null) {
+        $status = xlayer_fixed_deposit_unlock_status($asset, $chainNow);
+    }
+    if ($status === null) {
+        return ['ok' => false, 'text' => '查询失败（请确认合约地址与 TenWeekBankV2 / 定存金库类型一致）'];
+    }
+    return $status;
+}
+
+if (isset($_GET['unlock'])) {
+    header('Content-Type: application/json; charset=utf-8');
+    echo json_encode(xlayer_unlock_status((string) $_GET['unlock']), JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+$built = build_xlayer_portfolio(BANK_ADDRESS, EXPLORER_CONTRACT);
+$address = BANK_ADDRESS;
+$okbBalance = $built['okbBalance'];
+$okbPriceInfo = $built['okbPrice'];
+$portfolioHtml = $built['html'];
 
 require_once __DIR__ . '/includes/bank_common.php';
 $bank_page_id = 'bankv4-x';
@@ -236,13 +1018,126 @@ $bank_page_id = 'bankv4-x';
 <head>
     <script src="jquery.min.js"></script>
     <script src="ethers.umd.min.js" type="application/javascript"></script>
-    <title>私人银行v1.4.0 X Layer</title>
+    <title>十周银行v1.4.0 X Layer</title>
+    <style>
+        .bank-page-title {
+            position: relative;
+            z-index: 5;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            flex-wrap: wrap;
+        }
+        .copy-contract {
+            position: relative;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            width: 30px;
+            height: 30px;
+            padding: 0;
+            border: 1px solid #cbd5e1;
+            border-radius: 6px;
+            background: #f8fafc;
+            color: #334155;
+            cursor: pointer;
+        }
+        .copy-contract:hover,
+        .copy-contract:focus-visible {
+            background: #e2e8f0;
+            color: #0f172a;
+            outline: none;
+        }
+        .copy-contract-tip {
+            display: none;
+            position: absolute;
+            right: 0;
+            top: calc(100% + 8px);
+            padding: 4px 8px;
+            background: #0f172a;
+            color: #fff;
+            font-size: 12px;
+            font-weight: 500;
+            line-height: 1.4;
+            font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+            white-space: nowrap;
+            border-radius: 4px;
+            z-index: 20;
+            pointer-events: none;
+        }
+        .copy-contract:hover .copy-contract-tip,
+        .copy-contract:focus-visible .copy-contract-tip {
+            display: block;
+        }
+        .copy-toast {
+            font-size: 13px;
+            font-weight: 600;
+            color: #047857;
+            opacity: 0;
+        }
+        .copy-toast.is-visible {
+            opacity: 1;
+        }
+    </style>
 </head>
 
 <body>
 <?php bank_render_nav(); ?>
-    <h1>私人银行v1.4.0 X Layer</h1>
-    <p>MainBankApp · 链 ID 196 · 原生币锁定 3 天后 owner 可提取全部 OKB。</p>
+    <h1 class="bank-page-title">
+        十周银行v1.4.0 X Layer
+        <button type="button" class="copy-contract" id="copy-contract" data-address="<?= htmlspecialchars(BANK_ADDRESS, ENT_QUOTES, 'UTF-8') ?>" aria-label="复制合约地址" aria-describedby="copy-contract-tip">
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+                <rect x="8" y="8" width="12" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="2"></rect>
+                <path d="M6 16H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"></path>
+            </svg>
+            <span class="copy-contract-tip" id="copy-contract-tip" role="tooltip"><?= htmlspecialchars(BANK_ADDRESS, ENT_QUOTES, 'UTF-8') ?></span>
+        </button>
+        <span class="copy-toast" id="copy-toast" aria-live="polite"></span>
+    </h1>
+    <script>
+        (function () {
+            var button = document.getElementById('copy-contract');
+            var toast = document.getElementById('copy-toast');
+            var hideTimer = null;
+            if (!button || !toast) return;
+
+            function showToast(message) {
+                toast.textContent = message;
+                toast.classList.add('is-visible');
+                if (hideTimer) clearTimeout(hideTimer);
+                hideTimer = setTimeout(function () {
+                    toast.classList.remove('is-visible');
+                }, 2400);
+            }
+
+            function copyWithFallback(address) {
+                var input = document.createElement('textarea');
+                input.value = address;
+                input.setAttribute('readonly', '');
+                input.style.position = 'fixed';
+                input.style.left = '-9999px';
+                document.body.appendChild(input);
+                input.select();
+                var ok = document.execCommand('copy');
+                document.body.removeChild(input);
+                if (!ok) throw new Error('copy failed');
+            }
+
+            button.addEventListener('click', function () {
+                var address = button.getAttribute('data-address') || '';
+                var done = function () { showToast('已复制'); };
+                var fail = function () { showToast('复制失败'); };
+                if (navigator.clipboard && window.isSecureContext) {
+                    navigator.clipboard.writeText(address).then(done, function () {
+                        try { copyWithFallback(address); done(); } catch (err) { fail(); }
+                    });
+                    return;
+                }
+                try { copyWithFallback(address); done(); } catch (err) { fail(); }
+            });
+        })();
+    </script>
+    <p>TenWeekBankV2 · 链 ID 196 · owner 每周可对该资产提取一次（约为上次存入后存量的 1/10）。</p>
     <p id="okb-price-hint"
        data-balance="<?= htmlspecialchars($okbBalance, ENT_QUOTES, 'UTF-8') ?>"
        data-needs-client="<?= $okbPriceInfo === null ? '1' : '0' ?>"
@@ -255,7 +1150,7 @@ $bank_page_id = 'bankv4-x';
         <?php endif; ?>
     </p>
 
-    <?php echo render_okb_row($okbBalance, $okbUsdValue, EXPLORER_CONTRACT, $okbPriceInfo); ?>
+    <?php echo $portfolioHtml; ?>
 
     <div class="bank-wallet-panel" style="position:fixed;top:5px;right:10px;text-align:right;">
         <div style="margin:5px 0 5px 0;">Account : <span id="wallet_address" style="cursor:pointer;">点击连接</span></div>
@@ -288,12 +1183,9 @@ $bank_page_id = 'bankv4-x';
         var provider = null;
         var readProvider = new ethers.providers.JsonRpcProvider('<?=XLAYER_RPC?>');
 
-        var Abi = [
-            'function owner() view returns (address)',
-            'function unlockTime(address asset) view returns (uint64)',
-            'function withdrawNative(address payable to, uint256 amount)',
-            'function NATIVE() view returns (address)'
-        ];
+        var Abi = [{"inputs":[],"stateMutability":"payable","type":"constructor"},{"inputs":[],"name":"owner","outputs":[{"internalType":"address payable","name":"","type":"address"}],"stateMutability":"view","type":"function"},{"inputs":[{"internalType":"contract IERC20","name":"","type":"address"}],"name":"tokenCubes","outputs":[{"internalType":"uint32","name":"lastWithdrawTime","type":"uint32"},{"internalType":"uint256","name":"withdrawAmount","type":"uint256"},{"internalType":"uint256","name":"newIncomeAmount","type":"uint256"},{"internalType":"uint256","name":"leftAmount","type":"uint256"}],"stateMutability":"view","type":"function"},{"inputs":[{"internalType":"address","name":"token_","type":"address"}],"name":"withdraw","outputs":[{"internalType":"bool","name":"","type":"bool"}],"stateMutability":"nonpayable","type":"function"},{"inputs":[],"name":"withdrawETH","outputs":[{"internalType":"bool","name":"","type":"bool"}],"stateMutability":"nonpayable","type":"function"},{"stateMutability":"payable","type":"receive"}];
+
+        const WITHDRAW_PERIOD_SEC = 86400 * 7;
 
         var BANK_ADDRESS = '<?=$address?>';
 
@@ -524,20 +1416,15 @@ $bank_page_id = 'bankv4-x';
 
             $('.btn_query_tiqu').click(function () {
                 const $btn = $(this);
+                const $out = $btn.next('span');
                 const tokenAddr = $btn.attr('data-token');
-                const vault = new ethers.Contract(BANK_ADDRESS, Abi, readProvider);
-                vault.unlockTime(tokenAddr).then((unlockAt) => {
-                    const ts = unlockAt.toNumber();
-                    const now = Math.floor(Date.now() / 1000);
-                    if (ts === 0) {
-                        $btn.next('span').text('未存入');
-                    } else {
-                        $btn.next('span').text(formatLeft(ts, now));
-                    }
-                }).catch((err) => {
-                    console.error(err);
-                    $btn.next('span').text('查询失败');
-                });
+                $out.text('…');
+                fetch('bankv4-x.php?unlock=' + encodeURIComponent(tokenAddr), { cache: 'no-store' })
+                    .then(function (res) { return res.json(); })
+                    .then(function (data) {
+                        $out.text((data && data.text) ? data.text : '查询失败');
+                    })
+                    .catch(function () { $out.text('网络或服务器异常，请重试'); });
             });
 
             $('.btn_query_tiqu_2').click(function () {
@@ -545,7 +1432,9 @@ $bank_page_id = 'bankv4-x';
                     alert('请先安装 MetaMask 浏览器扩展');
                     return false;
                 }
-                const tokenAddr = $(this).attr('data-token');
+                const $btn = $(this);
+                const tokenAddr = $btn.attr('data-token');
+                const isETH = $btn.attr('data-iseth');
                 const signer = provider.getSigner();
                 const vaultRead = new ethers.Contract(BANK_ADDRESS, Abi, provider);
                 const vault = vaultRead.connect(signer);
@@ -562,27 +1451,37 @@ $bank_page_id = 'bankv4-x';
                             return;
                         }
 
-                        const unlockAt = (await vault.unlockTime(tokenAddr)).toNumber();
-                        const now = Math.floor(Date.now() / 1000);
-                        if (unlockAt === 0) {
-                            alert('暂无原生币存款记录');
-                            return;
-                        }
-                        if (now < unlockAt) {
-                            alert(formatLeft(unlockAt, now) + ' 后可提取');
+                        const amount = ethers.BigNumber.from($btn.attr('data-amount') || '0');
+                        if (amount.isZero()) {
+                            alert('合约内该资产余额为 0，无法提取');
                             return;
                         }
 
-                        const balance = await provider.getBalance(BANK_ADDRESS);
-                        if (balance.isZero()) {
-                            alert('合约 OKB 余额为 0');
-                            return;
-                        }
-
-                        const tx = await vault.withdrawNative(ownerAddr, balance);
-                        await tx.wait();
-                        alert('withdraw success');
-                        location.reload();
+                        vault.tokenCubes(tokenAddr).then(async (res) => {
+                            const lastWithdrawTime = ethers.BigNumber.from(res[0]).toNumber();
+                            const timestamp = Math.floor(Date.now() / 1000);
+                            if (lastWithdrawTime + WITHDRAW_PERIOD_SEC < timestamp) {
+                                try {
+                                    const tx = isETH == 1
+                                        ? await vault.withdrawETH()
+                                        : await vault.withdraw(tokenAddr);
+                                    await tx.wait();
+                                    alert('withdraw success');
+                                    location.reload();
+                                } catch (error) {
+                                    console.error('Error:', error);
+                                    alert('Error: ' + (error.reason || error.message));
+                                }
+                            } else {
+                                const lefttime = lastWithdrawTime + WITHDRAW_PERIOD_SEC - timestamp;
+                                alert(
+                                    Math.floor(lefttime / 86400) + '天' +
+                                    Math.floor(lefttime % 86400 / 3600) + '小时' +
+                                    Math.floor(lefttime % 86400 % 3600 / 60) + '分钟' +
+                                    ' 后可提取'
+                                );
+                            }
+                        });
                     } catch (error) {
                         console.error('Error:', error);
                         alert('Error: ' + (error.reason || error.message));

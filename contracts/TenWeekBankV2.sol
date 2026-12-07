@@ -27,12 +27,13 @@ interface IERC20 {
 
 /**
  * 每周提取十分之一（支持 ERC20 和原生币 ETH）
+ *   十周银行
  *
- * @title BTCBankTenWeekV2
+ * @title TenWeekBankV2
  * @author
  * @notice 使用 call() 安全转账原生币
  */
-contract BTCBankTenWeekV2 {
+contract TenWeekBankV2 {
     address payable public owner;
 
     constructor() payable {
