@@ -421,6 +421,81 @@ function xlayer_scan_transfers(string $address, int $fromBlock, int $toBlock): a
     return ['tokens' => array_keys($found), 'lastBlock' => $toBlock];
 }
 
+function xlayer_watch_tokens(): array
+{
+    return [
+        ['address' => '0xb6ceceab302e2e4948951ee7843fc24e92933061', 'symbol' => 'USDC', 'decimals' => 6],
+        ['address' => '0x74b7f16337b8972027f6196a17a631ac6de26d22', 'symbol' => 'USDC', 'decimals' => 6],
+        ['address' => '0xa8ce8aee21bc2a48a5ef670afcc9274c7bbbc035', 'symbol' => 'USDC.e', 'decimals' => 6],
+        ['address' => '0x1e4a5963abfd975d8c9021ce480b42188849d41d', 'symbol' => 'USDT', 'decimals' => 6],
+        ['address' => '0x779ded0c9e1022225f8e0630b35a9b54be713736', 'symbol' => 'USDT0', 'decimals' => 6],
+        ['address' => '0x4ae46a509f6b1d9056937ba4500cb143933d2dc8', 'symbol' => 'USDG', 'decimals' => 6],
+        ['address' => '0xc5015b9d9161dca7e18e32f6f25c4ad850731fd4', 'symbol' => 'DAI', 'decimals' => 18],
+        ['address' => '0xe538905cf8410324e03a5a23c1c177a474d59b2b', 'symbol' => 'WOKB', 'decimals' => 18],
+        ['address' => '0xe7b000003a45145decf8a28fc755ad5ec5ea025a', 'symbol' => 'xETH', 'decimals' => 18],
+        ['address' => '0xb7c00000bcdeef966b20b3d884b98e64d2b06b4f', 'symbol' => 'xBTC', 'decimals' => 8],
+        ['address' => '0x505000008de8748dbd4422ff4687a4fc9beba15b', 'symbol' => 'xSOL', 'decimals' => 9],
+        ['address' => '0xafeab3b85b6a56cf5f02317f0f7a23340eb983d7', 'symbol' => 'xBETH', 'decimals' => 18],
+        ['address' => '0x14a686103854dab7b8801e31979caa595835b25d', 'symbol' => 'xOKSOL', 'decimals' => 9],
+    ];
+}
+
+function xlayer_batch_token_raw_balances(string $holder, array $tokenAddresses): array
+{
+    $pad = str_repeat('0', 24) . substr(strtolower($holder), 2);
+    $out = [];
+    foreach (array_chunk(array_values($tokenAddresses), 8) as $chunk) {
+        $calls = [];
+        foreach ($chunk as $token) {
+            $calls[] = ['eth_call', [['to' => $token, 'data' => '0x70a08231' . $pad], 'latest']];
+        }
+        $items = xlayer_rpc_batch_retry($calls);
+        if ($items === null) {
+            foreach ($chunk as $token) {
+                $rawHex = xlayer_eth_call($token, '0x70a08231' . $pad);
+                $out[$token] = ($rawHex === null || strlen($rawHex) < 3) ? null : hex_to_dec_string($rawHex);
+            }
+            continue;
+        }
+        foreach ($chunk as $i => $token) {
+            $rawHex = $items[$i]->result ?? null;
+            $out[$token] = (!is_string($rawHex) || $rawHex === '0x') ? null : hex_to_dec_string($rawHex);
+        }
+    }
+    return $out;
+}
+
+function xlayer_cached_tokens(string $address): array
+{
+    $path = sys_get_temp_dir() . '/fixeddeposit-xlayer-scan.json';
+    if (!is_file($path)) {
+        return [];
+    }
+    $cache = json_decode((string) file_get_contents($path), true);
+    if (!is_array($cache) || strtolower((string) ($cache['address'] ?? '')) !== strtolower($address)) {
+        return [];
+    }
+    $tokens = [];
+    foreach ($cache['tokens'] ?? [] as $token) {
+        $token = strtolower((string) $token);
+        if (preg_match('/^0x[0-9a-f]{40}$/', $token)) {
+            $tokens[] = $token;
+        }
+    }
+    return $tokens;
+}
+
+function xlayer_recent_transfer_tokens(string $address, int $lookback = 1000): array
+{
+    $latest = xlayer_block_number();
+    if ($latest === null) {
+        return [];
+    }
+    $from = max(1, $latest - $lookback + 1);
+    $scan = xlayer_scan_transfers($address, $from, $latest);
+    return $scan['tokens'];
+}
+
 function xlayer_known_tokens(string $address): array
 {
     @set_time_limit(0);
@@ -454,7 +529,8 @@ function xlayer_known_tokens(string $address): array
             $from = $cache['lastBlock'] === null ? (int) $cache['deployBlock'] : ((int) $cache['lastBlock'] + 1);
         }
         if ($from !== null && $from <= $latest) {
-            $scan = xlayer_scan_transfers($address, $from, $latest);
+            $scanTo = min($latest, $from + 4999);
+            $scan = xlayer_scan_transfers($address, $from, $scanTo);
             foreach ($scan['tokens'] as $token) {
                 $tokens[$token] = true;
             }
@@ -756,7 +832,7 @@ function xlayerscan_tokens(string $address): ?array
         'offset' => '100',
         'sort' => 'desc',
     ]);
-    $raw = http_get_text($url, 8);
+    $raw = http_get_text($url, 4);
     $json = $raw ? json_decode($raw) : null;
     if (!is_object($json) || !isset($json->status)) {
         @touch($down);
@@ -795,25 +871,52 @@ function xlayerscan_tokens(string $address): ?array
 
 function portfolio_held_tokens(string $address): array
 {
-    $pad = str_repeat('0', 24) . substr(strtolower($address), 2);
-    $listed = xlayerscan_tokens($address);
-    $meta = [];
-    if ($listed === null) {
-        foreach (xlayer_known_tokens($address) as $token) {
-            $meta[] = ['address' => $token, 'symbol' => '', 'decimals' => null];
-        }
-    } else {
-        $meta = $listed;
+    $metaByAddr = [];
+    foreach (xlayer_watch_tokens() as $item) {
+        $token = strtolower($item['address']);
+        $metaByAddr[$token] = [
+            'address' => $token,
+            'symbol' => $item['symbol'],
+            'decimals' => $item['decimals'],
+        ];
     }
-    $held = [];
-    foreach ($meta as $item) {
-        $token = $item['address'];
-        $rawHex = xlayer_eth_call($token, '0x70a08231' . $pad);
-        if ($rawHex === null) {
-            continue;
+    $watchBalances = xlayer_batch_token_raw_balances($address, array_keys($metaByAddr));
+
+    $listed = xlayerscan_tokens($address);
+    if (is_array($listed)) {
+        foreach ($listed as $item) {
+            $token = strtolower((string) ($item['address'] ?? ''));
+            if (!preg_match('/^0x[0-9a-f]{40}$/', $token)) {
+                continue;
+            }
+            $prev = $metaByAddr[$token] ?? ['address' => $token, 'symbol' => '', 'decimals' => null];
+            if (trim((string) ($item['symbol'] ?? '')) !== '') {
+                $prev['symbol'] = trim((string) $item['symbol']);
+            }
+            if (isset($item['decimals']) && $item['decimals'] !== null) {
+                $prev['decimals'] = $item['decimals'];
+            }
+            $metaByAddr[$token] = $prev;
         }
-        $rawDec = hex_to_dec_string($rawHex);
-        if (bccomp($rawDec, '0') !== 1) {
+    }
+    foreach (array_merge(xlayer_cached_tokens($address), xlayer_recent_transfer_tokens($address)) as $token) {
+        $token = strtolower((string) $token);
+        if (!isset($metaByAddr[$token]) && preg_match('/^0x[0-9a-f]{40}$/', $token)) {
+            $metaByAddr[$token] = ['address' => $token, 'symbol' => '', 'decimals' => null];
+        }
+    }
+
+    $extra = [];
+    foreach (array_keys($metaByAddr) as $token) {
+        if (!array_key_exists($token, $watchBalances)) {
+            $extra[] = $token;
+        }
+    }
+    $balances = $watchBalances + ($extra ? xlayer_batch_token_raw_balances($address, $extra) : []);
+    $held = [];
+    foreach ($metaByAddr as $token => $item) {
+        $rawDec = $balances[$token] ?? null;
+        if ($rawDec === null || bccomp($rawDec, '0') !== 1) {
             continue;
         }
         $symbol = trim((string) $item['symbol']);
@@ -835,7 +938,7 @@ function portfolio_held_tokens(string $address): array
             'address' => $token,
             'symbol' => $symbol,
             'raw' => $rawDec,
-            'amount' => format_token_amount($rawDec, $decimals),
+            'amount' => format_token_amount($rawDec, (int) $decimals),
         ];
     }
     return $held;
@@ -843,10 +946,6 @@ function portfolio_held_tokens(string $address): array
 
 function build_xlayer_portfolio(string $address, string $explorerUrl): array
 {
-    $fromZerion = zerion_portfolio($address, $explorerUrl);
-    if ($fromZerion !== null) {
-        return $fromZerion;
-    }
     $nativeRaw = xlayer_native_raw($address);
     if ($nativeRaw === null) {
         $nativeRaw = '0';
