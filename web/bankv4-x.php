@@ -182,6 +182,76 @@ function get_okb_usd_price()
     return null;
 }
 
+/** @return array{price: float, source: string}|null */
+function get_btc_usd_price_okx()
+{
+    $raw = http_get_text('https://www.okx.com/api/v5/market/ticker?instId=BTC-USDT');
+    if ($raw === null) {
+        return null;
+    }
+    $json = json_decode($raw);
+    if (!$json || ($json->code ?? '') !== '0' || empty($json->data[0]->last)) {
+        return null;
+    }
+    $price = (float) $json->data[0]->last;
+    if ($price <= 0) {
+        return null;
+    }
+    return ['price' => $price, 'source' => 'OKX BTC-USDT'];
+}
+
+/** @return array{price: float, source: string}|null */
+function get_btc_usd_price_binance()
+{
+    $raw = http_get_text('https://api.binance.com/api/v3/ticker/price?symbol=BTCUSDT');
+    if ($raw === null) {
+        return null;
+    }
+    $json = json_decode($raw);
+    if (!$json || !isset($json->price)) {
+        return null;
+    }
+    $price = (float) $json->price;
+    if ($price <= 0) {
+        return null;
+    }
+    return ['price' => $price, 'source' => 'Binance BTCUSDT'];
+}
+
+/** @return array{price: float, source: string}|null */
+function get_btc_usd_price_coingecko()
+{
+    $raw = http_get_text('https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=usd');
+    if ($raw === null) {
+        return null;
+    }
+    $json = json_decode($raw);
+    if (!$json || !isset($json->bitcoin->usd)) {
+        return null;
+    }
+    $price = (float) $json->bitcoin->usd;
+    if ($price <= 0) {
+        return null;
+    }
+    return ['price' => $price, 'source' => 'CoinGecko BTC'];
+}
+
+/** @return array{price: float, source: string}|null */
+function get_btc_usd_price()
+{
+    foreach ([
+        'get_btc_usd_price_okx',
+        'get_btc_usd_price_binance',
+        'get_btc_usd_price_coingecko',
+    ] as $fn) {
+        $info = $fn();
+        if ($info !== null) {
+            return $info;
+        }
+    }
+    return null;
+}
+
 function format_balance_usd($balance, ?array $priceInfo)
 {
     if ($priceInfo === null) {
@@ -582,6 +652,12 @@ function token_price_fallback(string $address, string $symbol): ?array
             if ($price > 0) {
                 return ['price' => $price, 'source' => 'OKX ' . $inst];
             }
+        }
+    }
+    if (strtoupper($symbol) === 'XBTC') {
+        $btc = get_btc_usd_price();
+        if ($btc !== null) {
+            return ['price' => $btc['price'], 'source' => $btc['source'] . '（xBTC 按 BTC）'];
         }
     }
     return null;
